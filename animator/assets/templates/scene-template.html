@@ -1,0 +1,69 @@
+<!doctype html>
+<!-- Scene template: copy to compositions/<scene>.html, replace <scene>, <name>, <place>.
+     Host in index.html (after gsap, animator-kit.js, every parts/character/plate/lipsync script):
+     <div id="<scene>" class="clip" data-composition-id="<scene>" data-composition-src="compositions/<scene>.html"
+          data-start=".." data-duration=".." data-track-index="0" data-track-kind="graphics" data-width="1080" data-height="1920"></div>
+     Ids must be unique across ALL scenes (they share one document): prefix everything with the scene id. -->
+<html>
+  <head><meta charset="UTF-8" /></head>
+  <body>
+    <template>
+      <style>
+        #root { position: absolute; inset: 0; overflow: hidden; background: #1a1830; }
+        #sc-stage { position: absolute; inset: 0; width: 1080px; height: 1920px; }
+      </style>
+      <div id="root" data-composition-id="<scene>" data-width="1080" data-height="1920">
+        <svg id="sc-stage" viewBox="0 0 1080 1920" xmlns="http://www.w3.org/2000/svg">
+          <defs></defs>
+          <g id="sc-cam">
+            <g id="sc-bg" filter="url(#soft-bg)"></g>   <!-- traced plate whose lamp/window motivates the character's rim light -->
+            <g id="sc-props"></g>
+            <g id="sc-host"></g>
+          </g>
+          <rect width="1080" height="1920" filter="url(#grain)" opacity="0.07" style="mix-blend-mode: overlay" />
+        </svg>
+      </div>
+      <script>
+        (function () {
+          const A = window.Animator, S0 = 0, T = 10;        // S0 = scene start in the film, T = its duration
+          const G = (t) => t - S0;                           // write beats in film time, convert here
+          const stage = document.querySelector("#sc-stage");
+          A.injectDefs(stage, { boil: 1.6 });
+          document.querySelector("#sc-bg").innerHTML = A.part("bg/<place>", { id: "sc-plate", x: 540, y: 900, s: 1.12 });
+          A.mount("#sc-host", "<name>", { id: "hero" });
+          A.inkBoil(stage);
+          A.rigOrigins(stage);
+
+          const tl = gsap.timeline({ paused: true });
+          gsap.set("#sc-cam", { svgOrigin: "540 800" });
+          gsap.set("#sc-host", { scale: 0.82, svgOrigin: "540 1920" });      // room for raised hands
+          const P = (side, name) => A.characters["<name>"].pose(side, name), LINE = window.LINES.line1, L0 = G(0.3);
+
+          // life
+          tl.fromTo("#sc-cam", { scale: 1 }, { scale: 1.05, duration: T, ease: "sine.inOut" }, 0);
+          A.boil(tl, "#boil-ink-turb", 0, T);
+          A.boil(tl, "#grain-turb", 0, T, 24, 40);
+          A.breathe(tl, "#hero-body, #hero-body-front", 0, T, { amount: 0.006, period: 3.4, origin: "50% 100%" });
+          A.armSet(tl, "hero-armL", P("L", "rest")); A.armSet(tl, "hero-armR", P("R", "rest"));
+
+          // voice: lip sync + nods on the real clock
+          A.mouthTrack(tl, "#hero", LINE, L0);
+          A.speechLife(tl, LINE, L0, { nodSel: "#hero-nod" });
+
+          // acting, from the beat sheet: expression changes, gaze, gestures landing on stressed words
+          const X = (t, n) => A.expression(tl, "#hero", G(t), n, { mouth: false, headSel: "#hero-head", bodySel: "#hero-body" });
+          X(0, "happy");
+          A.armTo(tl, "hero-armL", G(0.35), P("L", "hello"), 0.3);            // lands on the greeting
+          A.wave(tl, "hero-armL", G(0.7), P("L", "hello"), { swings: 6 });
+          A.armTo(tl, "hero-armL", G(1.6), P("L", "rest"), 0.5, { ease: "power2.inOut", settle: false });
+          A.armTo(tl, "hero-armR", G(2.4), P("R", "explain"), 0.32);
+          A.armBeats(tl, "hero-armR", (LINE.emphasis || []).map((t) => L0 + t).filter((t) => t > G(2.8) && t < G(4.4)), P("R", "explain"));
+          A.armTo(tl, "hero-armR", G(4.6), P("R", "rest"), 0.5, { ease: "power2.inOut", settle: false });
+          A.blink(tl, "#hero", [G(1.9), G(4.1), G(7.3)]);
+
+          window.__timelines["<scene>"] = tl;
+        })();
+      </script>
+    </template>
+  </body>
+</html>
