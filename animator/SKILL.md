@@ -20,6 +20,15 @@ shows rigged vector art that moves. A still image panned around is not this skil
 was something a zoomed crop would have shown: a mouth on the chin, a mirrored hand, a neck on top of
 a collar, lip sync on the wrong clock. Read `references/review-checklist.md` before showing anything.
 
+**Methods bend to the environment; taste does not.** The scripts and install steps here are one
+working route (macOS, Homebrew, agent-desktop, ChatGPT, vtracer, HyperFrames). On another machine or
+agent, change the method freely: a different package manager or OS, another way to drive the image
+model or another image model, another tracer, aligner, voice or renderer, different file layout.
+What you may not change is the standard the result is held to: the look in
+`references/style-bible.md`, the rig and acting rules in `references/rig-and-kit.md` and
+`references/directing.md`, and every item in `references/review-checklist.md`. If a substitute
+cannot meet that standard, say so instead of lowering it.
+
 ## First use
 
 ```bash
