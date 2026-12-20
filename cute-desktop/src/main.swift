@@ -541,13 +541,17 @@ func lookMenubar() -> String {
         AXUIElementSetMessagingTimeout(el, 0.2)
         let owner = appName(a)
         for (path, it) in extras(el) {
-            let v = attrs(it, ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier"])
+            let v = attrs(it, ["AXTitle", "AXDescription", "AXHelp", "AXIdentifier", "AXValue"])
             var label = [v[0], v[1], v[2]].compactMap { str($0) }.map(tidyLabel).first { !$0.isEmpty } ?? ""
             if label.isEmpty { label = str(v[3]) ?? owner }
+            let value = tidyLabel(str(v[4]) ?? "")   // battery 42%, volume 100%, the clock's time
+            // Never offer the user's own screen recording controls (an agent once stopped a demo take).
+            if a.bundleIdentifier?.lowercased() == "com.apple.screencaptureui" || label.lowercased().contains("stop recording") { continue }
             let id = st.next; st.next += 1
             st.refs[String(id)] = Ref(p: path, r: str(attr(it, "AXRole")) ?? "", l: label, pid: a.processIdentifier, root: "extras")
             let showOwner = !system.contains(a.bundleIdentifier?.lowercased() ?? "") && !label.lowercased().contains(owner.lowercased())
-            out.append("  \(id) extra \(quote(clip(label, 60)))" + (showOwner ? " (\(owner))" : ""))
+            out.append("  \(id) extra \(quote(clip(label, 60)))" + (value.isEmpty || label.contains(value) ? "" : " = \(clip(value, 40))")
+                       + (showOwner ? " (\(owner))" : ""))
         }
     }
     st.screen = out.joined(separator: "\n")
@@ -629,15 +633,17 @@ var quietSettle = false
 
 func settleThenLook(_ pid: pid_t, _ msg: String) throws -> String {
     if quietSettle {
+        // A step inside a bigger action (type before its keys) asks for no wait at all.
+        if ProcessInfo.processInfo.environment["CUTE_DESKTOP_MAX_WAIT_MS"] == "0" { return msg }
         let saved = loadState()
         var prev = try look(pid: pid), stable = 0
         let start = Date()
         while Date().timeIntervalSince(start) < 1.5 {
-            usleep(150_000)
+            usleep(100_000)
             let cur = try look(pid: pid)
             stable = cur == prev ? stable + 1 : 0
             prev = cur
-            if stable >= 1 && Date().timeIntervalSince(start) > 0.3 { break }
+            if stable >= 1 && Date().timeIntervalSince(start) > 0.15 { break }
         }
         var st = saved; st.screen = prev; saveState(st)
         return msg
@@ -701,13 +707,32 @@ func debug(_ m: @autoclosure () -> String) {
 /// NSRunningApplication.activate() and AXFrontmost are ignored for CLI callers on recent macOS;
 /// asking Launch Services to open the (already running) app does bring it forward, like `open -a`.
 func bringToFront(_ pid: pid_t) {
+    let t0 = Date(); defer { debug("bringToFront \(pid): \(Int(Date().timeIntervalSince(t0) * 1000)) ms, front=\(frontPid() ?? -1)") }
     guard let app = NSRunningApplication(processIdentifier: pid) else { return }
     if let url = app.bundleURL, url.pathExtension == "app" {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
         let sem = DispatchSemaphore(value: 0)
         NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in sem.signal() }
-        _ = sem.wait(timeout: .now() + 3)
+        func waitFront(_ secs: Double) -> Bool {
+            let start = Date()
+            while Date().timeIntervalSince(start) < secs {
+                if frontPid() == pid { return true }
+                usleep(15_000)
+            }
+            return false
+        }
+        _ = sem.wait(timeout: .now() + 1)
+        // macOS sometimes turns this down for a background process (e.g. while the user types in
+        // another app); /usr/bin/open isn't refused.
+        if !waitFront(0.15) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-a", url.path]
+            try? p.run()
+            p.waitUntilExit()
+            _ = waitFront(1)
+        }
     } else {
         app.activate()
     }
@@ -734,13 +759,37 @@ func withFocus<T>(_ pid: pid_t, _ what: String, _ body: () throws -> T) throws -
     return try withFocusLock { try withFocusUnlocked(pid, body) }
 }
 
+/// Inside a chain, the app stays in front between steps; the user's app comes back once, at the end.
+var chainActive = false
+var chainRestore: pid_t? = nil
+
+func endChainFocus() {
+    if let p = chainRestore {
+        usleep(150_000)
+        bringToFront(p)
+        chainRestore = nil
+        pendingFocusRestore = nil
+    }
+}
+
+/// Set when withFocus had to switch apps: only then do keys need a moment before they go in.
+var focusJustChanged = true
+func focusPause(_ us: UInt32) { if focusJustChanged { usleep(us) } }
+/// After keys, before giving focus back: in a chain nothing is given back until the end.
+func afterKeysPause(_ us: UInt32) { usleep(chainActive ? 30_000 : us) }
+
 private func withFocusUnlocked<T>(_ pid: pid_t, _ body: () throws -> T) throws -> T {
     let prev = frontPid()
+    focusJustChanged = prev != pid
     if prev != pid {
         bringToFront(pid)
         for _ in 0..<40 where frontPid() != pid { usleep(25_000) }
         debug("front now \(frontPid() ?? -1) want \(pid)")
         usleep(80_000)
+    }
+    if chainActive {
+        if chainRestore == nil, let prev, prev != pid { chainRestore = prev; pendingFocusRestore = prev }
+        return try body()
     }
     if let prev, prev != pid { pendingFocusRestore = prev }
     defer {
@@ -920,7 +969,7 @@ func type(_ id: Int?, _ text: String, then keys: [String] = []) throws -> String
     let pid = loadState().pid
     showAct("key", nil, keys.map(prettyKeys).joined(separator: "  "))
     func press() throws { for c in keys { try sendKey(c, pid: pid); usleep(25_000) } }
-    if strictBackground { try press() } else { try withFocus(pid, "keys") { usleep(120_000); try press(); usleep(80_000) } }
+    if strictBackground { try press() } else { try withFocus(pid, "keys") { focusPause(120_000); try press(); afterKeysPause(80_000) } }
     return try settleThenLook(pid, "typed \(quote(clip(text, 40))) and pressed " + keys.joined(separator: " "))
 }
 
@@ -930,7 +979,7 @@ func typeOnly(_ id: Int?, _ text: String) throws -> String {
         showAct("type", nil, text)
         // Background apps (Calculator, Catalyst apps) drop keys: type with the app briefly in front.
         if strictBackground { typeText(text, pid: pid) }
-        else { try withFocus(pid, "typing") { usleep(150_000); typeText(text, pid: pid); usleep(100_000) } }
+        else { try withFocus(pid, "typing") { focusPause(150_000); typeText(text, pid: pid); afterKeysPause(100_000) } }
         return try settleThenLook(pid, "typed")
     }
     if let r = loadState().refs[String(id)], r.root == "ocr" {
@@ -942,6 +991,21 @@ func typeOnly(_ id: Int?, _ text: String) throws -> String {
     let done = "typed into \(id) \(quote(clip(ref.l, 40)))"
     showAct("type", el, text)
     func current() -> String { str(attr(el, "AXValue")) ?? "" }
+    /// Web editors take a while to take in a long burst of keys: wait until the text has arrived or
+    /// stopped changing, so a retry never lands on top of keys still coming in.
+    func landed() -> Bool {
+        let deadline = Date().addingTimeInterval(0.5 + Double(text.count) / 150)
+        var last = current(), still = 0
+        while Date() < deadline {
+            if last.contains(text) { return true }
+            usleep(80_000)
+            let now = current()
+            still = now == last ? still + 1 : 0
+            last = now
+            if still >= 3 { break }
+        }
+        return last.contains(text)
+    }
     // Real keystrokes, so the app reacts (search filters, buttons enable): press/focus, select all, type.
     var names: CFArray?
     AXUIElementCopyActionNames(el, &names)
@@ -953,7 +1017,7 @@ func typeOnly(_ id: Int?, _ text: String) throws -> String {
     typeText(text, pid: pid)
     usleep(120_000)
     debug("bg-typing: value=\(quote(current()))")
-    if current().contains(text) { return try settleThenLook(pid, done) }
+    if landed() { return try settleThenLook(pid, done) }
     // Some apps ignore keys sent while they're in the background: bring it forward briefly and retry.
     let typed: Bool = try withFocus(pid, "typing here") {
         usleep(200_000)
@@ -964,7 +1028,7 @@ func typeOnly(_ id: Int?, _ text: String) throws -> String {
         typeText(text, pid: pid)
         usleep(150_000)
         debug("focus-typing: front=\(frontPid() ?? -1) value=\(quote(current()))")
-        return current().contains(text)
+        return landed()
     }
     if typed { return try settleThenLook(pid, done) }
     // Last resort: set the text directly.
@@ -1236,7 +1300,7 @@ func runCommand(_ cmd: String, _ rest: [String]) throws -> String {
         func press() throws { for c in seq { try sendKey(c, pid: pid); usleep(25_000) } }
         // Background apps often drop keys, so keys go in with the app briefly in front (unless --bg).
         if strictBackground { try press() }
-        else { try withFocus(pid, "keys") { usleep(150_000); try press(); usleep(100_000) } }
+        else { try withFocus(pid, "keys") { focusPause(150_000); try press(); afterKeysPause(100_000) } }
         out = try settleThenLook(pid, "pressed " + combos.joined(separator: " ") + (times > 1 ? " ×\(times)" : ""))
     case "scroll":
         out = try scroll(try num(rest.first), rest.count > 1 ? rest[1] : "down", rest.count > 2 ? Int(rest[2]) ?? 1 : 1)
@@ -1314,7 +1378,19 @@ do {
     if steps.count <= 1 {
         print(try runCommand(args.first ?? "help", Array(args.dropFirst())))
     } else {
+        // Every number in the chain must be on the current screen, or nothing runs: numbers from an
+        // older look (e.g. a window's, after a menu bar look) would hit unrelated things.
+        let refs = loadState().refs
+        for (i, step) in steps.enumerated() where ["click", "type", "set", "scroll", "read"].contains(step[0]) {
+            guard step.count > 1, let n = Int(step[1].trimmingCharacters(in: CharacterSet(charactersIn: "@#"))) else { continue }
+            if step[0] == "type" && step.count == 2 { continue }   // type "123" at the cursor
+            if refs[String(n)] == nil {
+                throw Fail("step \(i + 1) uses \(n), which isn't on the current screen (it came from an older look); nothing was done. Run look and use its numbers.")
+            }
+        }
         var lines: [String] = []
+        chainActive = true
+        defer { endChainFocus() }
         for (i, step) in steps.enumerated() {
             quietSettle = i < steps.count - 1
             do {
@@ -1325,6 +1401,7 @@ do {
                 if i + 1 < steps.count { lines.append("(skipped the rest)") }
                 quietSettle = false
                 if let pid = try? targetPid(appArg), let l = try? look(pid: pid) { lines.append(l) }
+                endChainFocus()
                 print(lines.joined(separator: "\n"))
                 exit(1)
             }

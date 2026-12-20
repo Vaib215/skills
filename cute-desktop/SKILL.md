@@ -92,6 +92,9 @@ app "System Settings"
 
 - Send messages or email, pay, buy, delete, or change account or security settings only when the user
   clearly asked for exactly that. When in doubt, show what you're about to do and ask first.
+- Writing something new (a note, a document, a draft)? Create a new one first (`key cmd+n` or the
+  app's New button). `type <n>` replaces a field's whole text, so never aim it at existing content
+  (a selected note, a filled field) unless the user asked you to change that.
 - Don't quit apps or close windows unless asked. Leave things as the user had them.
 - Passwords: never type one the user didn't give you for that purpose; never read secure fields.
 - `quit <app>` asks the app to quit; if it shows an "unsaved changes" dialog, that dialog is printed:
