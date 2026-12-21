@@ -389,6 +389,13 @@ struct State: Codable {
     var next = 1
     var refs: [String: Ref] = [:]
     var screen = ""
+    var front: Int32? = nil   // the app in front when the last command ended
+}
+
+/// Remember which app the user had in front, to notice when they switch apps between commands.
+func rememberFront() {
+    guard let f = frontPid() else { return }
+    var st = loadState(); st.front = f; saveState(st)
 }
 
 /// CUTE_DESKTOP_STATE lets parallel callers (batch runs, the voice agent) keep separate element ids.
@@ -452,6 +459,8 @@ func targetPid(_ appName: String?) throws -> pid_t {
         return a.processIdentifier
     }
     let st = loadState()
+    // The user switched apps since our last command ("do this here"): follow them.
+    if let f = frontPid(), let was = st.front, f != was, f != st.pid { return f }
     if st.pid > 0, NSRunningApplication(processIdentifier: st.pid) != nil { return st.pid }
     guard let f = frontPid() else { throw Fail("no frontmost app") }
     return f
@@ -461,6 +470,11 @@ func targetPid(_ appName: String?) throws -> pid_t {
 
 var budget = 150
 var lastFrames: [Int: CGRect] = [:]   // screen frames of the ids from the last look (for `see`)
+
+func isElectron(_ pid: pid_t) -> Bool {
+    guard let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return false }
+    return FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+}
 
 func look(pid: pid_t, rootId: Int? = nil) throws -> String {
     let app = appElement(pid)
@@ -472,7 +486,17 @@ func look(pid: pid_t, rootId: Int? = nil) throws -> String {
         return "app \(quote(name)) has no open window"
     }
     var reader = Reader()
-    guard let tree = reader.read(win) else { throw Fail("could not read the window") }
+    guard var tree = reader.read(win) else { throw Fail("could not read the window") }
+    // Electron apps build their tree only after AXManualAccessibility is set: the first read is
+    // nearly empty. Give them a moment and read again.
+    func size(_ n: Node) -> Int { 1 + n.kids.reduce(0) { $0 + size($1) } }
+    if rootId == nil, isElectron(pid) {
+        for _ in 0..<3 where size(tree) < 12 {
+            usleep(350_000)
+            var r = Reader()
+            if let t = r.read(win) { tree = t }
+        }
+    }
     var root = tree
     var basePath: [Int] = []
     if let rootId {
@@ -1431,6 +1455,7 @@ do {
     let steps = args.split(separator: "then", omittingEmptySubsequences: true).map(Array.init)
     if steps.count <= 1 {
         print(try runCommand(args.first ?? "help", Array(args.dropFirst())))
+        rememberFront()
     } else {
         // Every number in the chain must be on the current screen, or nothing runs: numbers from an
         // older look (e.g. a window's, after a menu bar look) would hit unrelated things.
@@ -1462,6 +1487,7 @@ do {
             }
         }
         print(lines.joined(separator: "\n"))
+        rememberFront()
     }
 } catch let e as Fail {
     print("error: " + e.msg)
