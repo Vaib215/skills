@@ -5,7 +5,7 @@ import AppKit
 import ScreenCaptureKit
 
 /// The main display (menu bar one) as an image plus its frame in global top-left coordinates.
-private func captureMainDisplay() throws -> (CGImage, CGRect) {
+func captureMainDisplay() throws -> (CGImage, CGRect) {
     let perm = "see needs Screen Recording permission for this terminal/app (System Settings → Privacy & Security → Screen & System Audio Recording)"
     guard CGPreflightScreenCaptureAccess() else { throw Fail(perm) }
     let sem = DispatchSemaphore(value: 0)

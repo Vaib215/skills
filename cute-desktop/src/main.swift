@@ -630,6 +630,7 @@ func frameOf(_ el: AXUIElement) -> CGRect? {
 /// Inside a chain (`… then …`), steps between the first and last keep the ids of the look the
 /// chain was planned from: wait for the screen to settle, but don't renumber.
 var quietSettle = false
+var chainFirstStep = true
 
 func settleThenLook(_ pid: pid_t, _ msg: String) throws -> String {
     if quietSettle {
@@ -639,11 +640,11 @@ func settleThenLook(_ pid: pid_t, _ msg: String) throws -> String {
         var prev = try look(pid: pid), stable = 0
         let start = Date()
         while Date().timeIntervalSince(start) < 1.5 {
-            usleep(100_000)
+            usleep(50_000)
             let cur = try look(pid: pid)
             stable = cur == prev ? stable + 1 : 0
             prev = cur
-            if stable >= 1 && Date().timeIntervalSince(start) > 0.15 { break }
+            if stable >= 1 && Date().timeIntervalSince(start) > 0.08 { break }
         }
         var st = saved; st.screen = prev; saveState(st)
         return msg
@@ -666,6 +667,8 @@ func settleThenLook(_ pid: pid_t, _ msg: String) throws -> String {
         prev = cur
         if stable >= 2 && (changed || Date().timeIntervalSince(start) > 1.0) { break }
     }
+    // Say so when the action left the window exactly as it was: it may not have worked.
+    if !changed && !before.isEmpty { return msg + "\nnote: nothing on screen changed after this; check it worked\n" + prev }
     return msg + "\n" + prev
 }
 
@@ -816,6 +819,41 @@ func mouseClick(_ pt: CGPoint) {
     mouseIsDown = nil
 }
 
+/// Did the window change within a moment of an AXPress? (Doesn't renumber: the saved look is kept.)
+func pressTookEffect(_ pid: pid_t, before: String) -> Bool {
+    guard !before.isEmpty else { return true }
+    let saved = loadState()
+    defer { saveState(saved) }
+    let start = Date()
+    while Date().timeIntervalSince(start) < 0.6 {
+        usleep(50_000)
+        guard let cur = try? look(pid: pid) else { return true }
+        if cur != before { return true }
+    }
+    return false
+}
+
+/// Last resort when clicking an element did nothing: its accessibility frame may be wrong, so find
+/// its text on a screenshot and click that. Returns how it clicked, or nil if the text wasn't found.
+func clickByText(_ el: AXUIElement, _ ref: Ref, _ pid: pid_t, near: CGPoint) throws -> String? {
+    var label = ref.l
+    var r1 = Reader()
+    if label.isEmpty, let n = r1.read(el) { label = descendantText(n) }
+    let first = label.split(separator: ",").first.map(String.init) ?? label   // "Flatmates, CU …" -> "Flatmates"
+    var fields: [CGRect] = []
+    if let win = windowOf(appElement(pid)) {
+        var reader = Reader()
+        if let tree = reader.read(win) {
+            func walk(_ n: Node) { if ["AXTextField", "AXTextArea", "AXSearchField"].contains(n.role), let f = n.frame { fields.append(f) }; n.kids.forEach(walk) }
+            walk(tree)
+        }
+    }
+    guard let pt = ocrFind(first, pid: pid, near: near, avoid: fields) else { return nil }
+    debug("clicking \(first) by its text at \(pt)")
+    try withFocus(pid, "this click") { mouseClick(pt) }
+    return "clicked (by its text)"
+}
+
 func click(_ id: Int) throws -> String {
     if let ref = loadState().refs[String(id)], ref.root == "ocr" { return try ocrClick(id, ref) }
     let (el, ref, pid) = try resolve(id)
@@ -824,8 +862,16 @@ func click(_ id: Int) throws -> String {
     let acts = (names as? [String]) ?? []
     var how = ""
     showAct("click", el)
+    let before = loadState().screen
     if acts.contains("AXPress"), AXUIElementPerformAction(el, "AXPress" as CFString) == .success {
         how = "clicked"
+        // Some apps (WhatsApp's chat and search lists) accept AXPress and do nothing: click it for real.
+        if !pressTookEffect(pid, before: before), let pt = center(el) {
+            debug("AXPress had no effect on \(id); mouse click")
+            try withFocus(pid, "this click") { mouseClick(pt) }
+            how = "mouse-clicked"
+            if !pressTookEffect(pid, before: before) { how = try clickByText(el, ref, pid, near: pt) ?? how }
+        }
     } else if ref.r == "AXRow" || ref.r == "AXCell",
               AXUIElementSetAttributeValue(el, "AXSelected" as CFString, kCFBooleanTrue) == .success {
         how = "selected"
@@ -835,6 +881,7 @@ func click(_ id: Int) throws -> String {
     } else if let pt = center(el) {
         try withFocus(pid, "this click") { mouseClick(pt) }
         how = "mouse-clicked"
+        if !pressTookEffect(pid, before: before) { how = try clickByText(el, ref, pid, near: pt) ?? how }
     } else {
         throw Fail("can't click \(id)")
     }
@@ -1227,6 +1274,7 @@ cute-desktop: see and use Mac apps. Each element in a look has a number.
   highlight <n> [n…]       outline elements on screen
   spotlight <n>            dim everything except element n
   note "text"              show a message at the top of the screen
+  tell "text"              write an answer on the screen, in an empty spot (fades; questions stay)
   guide <n> "text"         point at n and wait for the user to do it; prints the new screen (teach step by step)
   clear                    remove drawings (they also fade after 60 s, or --for <sec>)
   apps                     running apps
@@ -1282,6 +1330,10 @@ func runCommand(_ cmd: String, _ rest: [String]) throws -> String {
         if let i = words.lastIndex(of: "press"), i > 0, i + 1 < words.count {
             after = Array(words[(i + 1)...]); words = Array(words[..<i])
             for c in after { _ = try keyCode(c) }   // reject typos before typing anything
+        } else if let i = words.lastIndex(where: { $0 == "key" || $0 == "keys" }), i > 0, i + 1 < words.count,
+                  words[(i + 1)...].allSatisfy({ (try? keyCode($0)) != nil }) {
+            // `type "hi" key return`: models write it like the key command; never type "key return" as text.
+            after = Array(words[(i + 1)...]); words = Array(words[..<i])
         }
         if words.count >= 2, let n = Int(words[0]) { out = try type(n, words.dropFirst().joined(separator: " "), then: after) }
         else { out = try type(nil, words.joined(separator: " "), then: after) }
@@ -1319,6 +1371,8 @@ func runCommand(_ cmd: String, _ rest: [String]) throws -> String {
     case "guide":
         guard let first = rest.first else { throw Fail("usage: guide <n> \"text\"") }
         out = try guide(try num(first), rest.dropFirst().joined(separator: " "), timeout: forSeconds ?? 90)
+    case "tell":
+        out = try tell(rest.joined(separator: " "), seconds: forSeconds)
     case "clear":
         try sendOverlay(OverlayCmd(op: "clear"), start: false)
         out = "cleared"
@@ -1393,6 +1447,7 @@ do {
         defer { endChainFocus() }
         for (i, step) in steps.enumerated() {
             quietSettle = i < steps.count - 1
+            chainFirstStep = i == 0
             do {
                 let o = try runCommand(step[0], Array(step.dropFirst()))
                 lines.append(quietSettle ? String(o.split(separator: "\n").first ?? "") : o)

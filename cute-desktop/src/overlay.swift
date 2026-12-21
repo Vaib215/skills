@@ -135,11 +135,41 @@ func annotate(_ op: String, ids: [Int], text: String?, seconds: Double?) throws 
 func showAct(_ kind: String, _ el: AXUIElement?, _ text: String? = nil) {
     let env = ProcessInfo.processInfo.environment
     if env["CUTE_DESKTOP_SHOW"] == "0" { return }
+    // Accessibility actions work on covered windows too. Drawing the cursor there would point at
+    // whatever is on top, so say where it's happening instead.
+    if let el, let f = frameOf(el) {
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        if pid > 0, !pointVisible(CGPoint(x: f.midX, y: f.midY), pid: pid) {
+            let app = NSRunningApplication(processIdentifier: pid).map(appName) ?? "the app"
+            let verb = ["click": "Clicking", "type": "Typing", "scroll": "Scrolling", "key": "Pressing keys"][kind] ?? "Working"
+            let what = kind == "type" && !(text ?? "").isEmpty ? ": \u{201C}\(clip(text!, 40))\u{201D}" : ""
+            _ = try? sendOverlay(OverlayCmd(op: "act", text: "\(verb) in \(app) (in the background)\(what)", targets: [], kind: "bg", worker: workerName))
+            usleep(120_000)
+            return
+        }
+    }
     var targets: [Target] = []
     if let el, let f = frameOf(el) { targets = [Target(ref: nil, pid: 0, window: "", frame: [f.minX, f.minY, f.width, f.height])] }
     guard (try? sendOverlay(OverlayCmd(op: "act", text: text, targets: targets, kind: kind, worker: workerName))) != nil else { return }
-    let wait = Double(env["CUTE_DESKTOP_SHOW_MS"] ?? "") ?? 320
+    // Inside a chain the cursor hops between nearby targets: a short glide is enough.
+    let wait = Double(env["CUTE_DESKTOP_SHOW_MS"] ?? "") ?? (chainActive && !chainFirstStep ? 140 : 320)
     usleep(UInt32((targets.isEmpty ? min(wait, 150) : wait) * 1000))
+}
+
+/// Is the point on screen showing `pid`'s window, rather than another app's window on top of it?
+func pointVisible(_ p: CGPoint, pid: pid_t) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return true }
+    for w in list {   // front to back
+        guard let bd = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: bd), r.contains(p) else { continue }
+        if ((w[kCGWindowAlpha as String] as? Double) ?? 1) < 0.05 { continue }
+        let owner = (w[kCGWindowOwnerPID as String] as? Int32) ?? -1
+        if owner == pid { return true }
+        // Floating panels, overlays and menus of other apps (our own drawings, HUDs) don't hide it.
+        if ((w[kCGWindowLayer as String] as? Int) ?? 0) != 0 { continue }
+        return false
+    }
+    return true
 }
 
 /// "cmd+shift+t" -> "⌘ ⇧ T"
@@ -172,6 +202,7 @@ final class Mark {
         case "flash": life = 0.7
         case "click", "scroll": life = 1.1
         case "key": life = 1.6
+        case "bg": life = 1.6
         case "type": life = 2.2 + Double((c.text ?? "").count) / 40
         default: life = c.seconds ?? 60
         }
@@ -196,6 +227,7 @@ final class OverlayView: NSView {
     final class Cursor {
         var from: CGPoint? = nil, to: CGPoint? = nil
         var start = Date.distantPast, last = Date.distantPast
+        var dur: Double = 0.3                    // this glide's length: short hops are quick
         var color = accent
     }
     var cursors: [String: Cursor] = [:]
@@ -253,6 +285,8 @@ final class OverlayView: NSView {
                 for t in m.targets { point(local(t.frame), m.text, a, pulse) }
             case "act":
                 drawAct(m, a, now)
+            case "tell":
+                if let t = m.targets.first { tell(m.text, local(t.frame), m.kind, a) }
             case "note":
                 let size = bubbleSize(m.text)
                 bubble(m.text, CGRect(x: mainTop.x - size.width / 2, y: mainTop.y, width: size.width, height: size.height), a)
@@ -286,6 +320,17 @@ final class OverlayView: NSView {
             else { box = CGRect(x: mainBottom.x - size.width / 2, y: mainBottom.y - size.height - 24, width: size.width, height: size.height) }
             if let r { outline(r, a * 0.8, 0.5) }
             bubble(label, box, a)
+        case "bg":
+            // Something happening in a covered window: a small note above the bottom of the screen.
+            let f = NSFont.systemFont(ofSize: 15, weight: .medium)
+            let b = (m.text as NSString).size(withAttributes: [.font: f])
+            let box = CGRect(x: mainBottom.x - (b.width + 44) / 2, y: mainBottom.y - b.height - 34, width: b.width + 44, height: b.height + 16)
+            let p = NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2)
+            NSColor(white: 0.07, alpha: 0.88 * a).setFill(); p.fill()
+            ink.withAlphaComponent(0.8 * a).setStroke(); p.lineWidth = 1.2; p.stroke()
+            let dot = NSBezierPath(ovalIn: CGRect(x: box.minX + 14, y: box.midY - 4, width: 8, height: 8))
+            ink.withAlphaComponent(a).setFill(); dot.fill()
+            (m.text as NSString).draw(at: CGPoint(x: box.minX + 30, y: box.minY + 8), withAttributes: [.font: f, .foregroundColor: NSColor.white.withAlphaComponent(a)])
         case "key":
             let text = prettyKeys(m.text)
             let f = NSFont.systemFont(ofSize: 26, weight: .semibold)
@@ -312,7 +357,7 @@ final class OverlayView: NSView {
         guard a > 0 else { return }
         let ink = c.color
         let from = c.from ?? to
-        var t = CGFloat(min(1, now.timeIntervalSince(c.start) / 0.3))
+        var t = CGFloat(min(1, now.timeIntervalSince(c.start) / c.dur))
         t = t * t * (3 - 2 * t)   // ease in-out
         let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
         let s: CGFloat = 1.35
@@ -358,6 +403,32 @@ final class OverlayView: NSView {
         let b = (text as NSString).boundingRect(with: NSSize(width: 320, height: 2000), options: [.usesLineFragmentOrigin],
                                                 attributes: [.font: font])
         return CGSize(width: ceil(b.width) + 26, height: ceil(b.height) + 18)
+    }
+
+    /// An answer written on the screen itself: no card, just text that reads on the calm area under it.
+    func tell(_ text: String, _ r: CGRect, _ tone: String, _ a: CGFloat) {
+        // White text over a soft, feathered shade: reads on any background, even video that moves
+        // after the spot was picked. No edges, so it doesn't look like a card.
+        let layers = 24
+        let each: CGFloat = (tone == "light" ? 0.034 : 0.026) * a
+        for i in 0..<layers {
+            let grow = CGFloat(layers - i) * 1.6
+            let rr = r.insetBy(dx: -8 - grow, dy: -4 - grow * 0.75)
+            let p = NSBezierPath(roundedRect: rr, xRadius: rr.height / 2, yRadius: rr.height / 2)
+            NSColor(white: 0.02, alpha: each).setFill()
+            p.fill()
+        }
+        let sh = NSShadow()
+        sh.shadowColor = NSColor.black.withAlphaComponent(0.85 * a)
+        sh.shadowBlurRadius = 3
+        sh.shadowOffset = NSSize(width: 0, height: -0.5)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: tellFont, .paragraphStyle: tellParagraph, .shadow: sh,
+            .foregroundColor: NSColor.white.withAlphaComponent(a)]
+        // The worker's colour as a small mark at the start, so you know who's talking.
+        let dot = NSBezierPath(ovalIn: CGRect(x: r.minX - 14, y: r.minY + 9, width: 7, height: 7))
+        ink.withAlphaComponent(a).setFill(); dot.fill()
+        (text as NSString).draw(with: r, options: [.usesLineFragmentOrigin], attributes: attrs)
     }
 
     func bubble(_ text: String, _ box: CGRect, _ a: CGFloat) {
@@ -461,6 +532,9 @@ final class OverlayDaemon: NSObject {
         case "spotlight", "note":
             view.marks.removeAll { $0.op == c.op }
             view.marks.append(Mark(c))
+        case "tell":   // one on-screen answer per worker; an empty one just removes it
+            view.marks.removeAll { $0.op == "tell" && $0.worker == (c.worker ?? "") }
+            if !(c.text ?? "").isEmpty { view.marks.append(Mark(c)) }
         case "act":
             view.marks.append(Mark(c))
             let cur = view.cursor(c.worker ?? "")
@@ -469,11 +543,12 @@ final class OverlayDaemon: NSObject {
                 let to = CGPoint(x: r.midX, y: r.midY)
                 cur.from = cur.to.map { now in
                     // start from wherever this cursor is drawn right now
-                    let t = min(1, Date().timeIntervalSince(cur.start) / 0.3)
+                    let t = min(1, Date().timeIntervalSince(cur.start) / cur.dur)
                     let from = cur.from ?? now
                     return CGPoint(x: from.x + (now.x - from.x) * t, y: from.y + (now.y - from.y) * t)
                 } ?? CGPoint(x: to.x - 120, y: to.y + 90)
                 cur.to = to
+                cur.dur = min(0.3, 0.12 + Double(hypot(to.x - (cur.from?.x ?? to.x), to.y - (cur.from?.y ?? to.y))) / 2500)
                 cur.start = Date()
             }
             cur.last = Date()

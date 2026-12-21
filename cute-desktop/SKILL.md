@@ -102,6 +102,10 @@ app "System Settings"
 
 ## When something fails
 
+- `note: nothing on screen changed after this`: the action probably didn't work. Don't report it as
+  done; look again and try another way (click the field first, use the menu, use keys).
+- **Before saying a task is done, find the proof on the latest screen** (the sent message, the switch
+  `= on`, the typed text). If it isn't there, it didn't happen: say so instead of guessing.
 - `no element n; run look` / `element n changed`: the screen moved on. Run `look` and use the new numbers.
 - `app "X" has no open window`: `open X` again (it reopens a window), or use `menu File "New Window"`.
 - `set n had no effect` / `can't set n`: the control ignored it. Click it, or use keys.

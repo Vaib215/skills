@@ -411,3 +411,29 @@ func ocrClick(_ id: Int, _ ref: Ref) throws -> String {
     usleep(400_000)
     return "clicked \(id) \(quote(clip(ref.l, 60)))\n" + (try ocrLook(pid: pid))
 }
+
+/// Where `label` really is in the app's window (screen points), nearest to `near`. For apps whose
+/// accessibility frames are wrong (WhatsApp's search results sit over the sidebar): find the text on
+/// a screenshot instead. Text fields are skipped (a search box holding the same words).
+func ocrFind(_ label: String, pid: pid_t, near: CGPoint, avoid: [CGRect] = []) -> CGPoint? {
+    guard let (id, frame, _) = try? ocrWindow(pid), let img = try? captureWindow(id, frame),
+          let boxes = (try? recognize(img, size: frame.size)) ?? nil else { return nil }
+    func norm(_ s: String) -> String {
+        s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+    }
+    let want = norm(label)
+    guard want.count >= 2 else { return nil }
+    let head = String(want.prefix(24))
+    var best: (CGPoint, CGFloat)? = nil
+    for b in boxes {
+        let t = norm(b.text)
+        guard t.count >= 3, t == want || t.hasPrefix(head) || (want.hasPrefix(t) && t.count >= min(want.count, 4)) else { continue }
+        let p = CGPoint(x: frame.minX + b.rect.midX, y: frame.minY + b.rect.midY)
+        if avoid.contains(where: { $0.contains(p) }) { continue }
+        // Wrong frames are mostly off sideways, so up/down distance counts more.
+        let d = hypot((p.x - near.x) * 0.3, p.y - near.y)
+        if best == nil || d < best!.1 { best = (p, d) }
+    }
+    debug("ocrFind \(label): \(best.map { "\(Int($0.0.x)),\($0.0.y)" } ?? "none")")
+    return best?.0
+}
