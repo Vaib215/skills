@@ -211,12 +211,65 @@ func prettyKeys(_ combo: String) -> String {
 
 // MARK: - daemon side
 
+/// The element a drawing points at, held on to so that following it is one question to its app instead of
+/// a read of the whole window (which blocks the app's own main thread). Used only on the tracking queue.
+final class Follow {
+    private var el: AXUIElement? = nil
+    private var name = "", at: CGRect? = nil      // as it was when last seen
+    private var looked = Date.distantPast         // when the last proper lookup ended,
+    private var took = 0.0, rest = 4.0            // how long it took, and how many times that to wait before the next
+
+    /// Where it is now; nil = unknown, leave the drawing where it is.
+    func frame(_ ref: Ref, _ t: Target) -> CGRect? {
+        if let el {
+            let (now, f) = glance(el)
+            if let f, now == name {
+                // A same-named one that moves may be a reused list row: check again soon.
+                if f != at, ref.k != nil { rest = 4 }
+                at = f
+            } else { self.el = nil; rest = 4 }
+        }
+        let seen = el == nil ? nil : at
+        // Held or lost, look it up properly now and then: at most a fifth of the time, a twentieth once it's quiet.
+        let start = Date()
+        guard start.timeIntervalSince(looked) >= took * rest else { return seen }
+        defer { looked = Date(); took = looked.timeIntervalSince(start); rest = min(20, rest * 2) }
+        do {
+            let (found, _) = try resolveRef(ref, pid: t.pid, window: t.window)
+            let (now, f) = glance(found)
+            guard let now, let f else { el = nil; return nil }
+            el = found; name = now; at = f
+            return f
+        } catch {
+            if (error as? Fail)?.stale == true { el = nil; return nil }
+            return seen   // the app is busy: that says nothing about the element
+        }
+    }
+
+    /// Its role and name, and its frame. Only an element named by what's inside it (a table row) takes more than one question.
+    private func glance(_ el: AXUIElement) -> (String?, CGRect?) {
+        let v = attrs(el, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXPosition", "AXSize"])
+        guard let role = str(v[0]), let p = axPoint(v[6]), let s = axSize(v[7]) else { return (nil, nil) }
+        let n = Node(el, [])
+        n.role = role; n.sub = str(v[1]) ?? ""; n.title = str(v[2]) ?? ""; n.desc = str(v[3]) ?? ""
+        n.value = str(v[4]); n.placeholder = str(v[5]) ?? ""
+        let r = shortRole(n)
+        var name = baseLabel(n, r)
+        if name.isEmpty, INTERACTIVE.contains(r) || ["image", "cell", "group"].contains(r) {
+            var inside = Reader(clip: .infinite)
+            name = inside.read(el).map(liveLabel) ?? ""
+        }
+        return ("\(r) \(name)", CGRect(origin: p, size: s))
+    }
+}
+
 final class Mark {
     let op: String
     let worker: String
     let kind: String
     let text: String
     var targets: [Target]
+    let follows: [Follow]        // one per target
     let born = Date()
     let dies: Date
     var image: NSImage? = nil    // op "tell": the finished answer, drawn once (see drawTell); goes when the mark goes
@@ -224,6 +277,7 @@ final class Mark {
         op = c.op
         text = c.text ?? ""
         targets = c.targets
+        follows = c.targets.map { _ in Follow() }
         let life: Double
         switch c.kind ?? c.op {
         case "flash": life = 0.7
@@ -671,14 +725,23 @@ final class OverlayDaemon: NSObject {
         }
     }
 
+    /// Asking an app where its element is can take long (big window, busy app): never on the drawing thread.
+    let trackQueue = DispatchQueue(label: "track", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    var tracking = false
+
     func track() {
-        for m in view.marks where m.op != "flash" {
-            for i in m.targets.indices {
-                guard let ref = m.targets[i].ref,
-                      let (el, _) = try? resolveRef(ref, pid: m.targets[i].pid, window: m.targets[i].window),
-                      let f = frameOf(el) else { continue }
-                m.targets[i].frame = [f.minX, f.minY, f.width, f.height]
+        if tracking { return }   // the last round is still waiting for an app
+        let todo = view.marks.filter { $0.op != "flash" }.flatMap { m in
+            m.targets.indices.compactMap { i in m.targets[i].ref.map { (m, i, $0, m.targets[i]) } }
+        }
+        if todo.isEmpty { return }
+        tracking = true
+        trackQueue.async {
+            for (m, i, ref, t) in todo {
+                guard let f = m.follows[i].frame(ref, t) else { continue }
+                DispatchQueue.main.async { m.targets[i].frame = [f.minX, f.minY, f.width, f.height] }
             }
+            DispatchQueue.main.async { self.tracking = false }
         }
     }
 }
