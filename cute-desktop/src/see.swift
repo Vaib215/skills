@@ -4,8 +4,8 @@
 import AppKit
 import ScreenCaptureKit
 
-/// The main display (menu bar one) as an image plus its frame in global top-left coordinates.
-func captureMainDisplay() throws -> (CGImage, CGRect) {
+/// The main display (menu bar one), or the one holding `pt`, as an image plus its frame in global top-left coordinates.
+func captureMainDisplay(containing pt: CGPoint? = nil) throws -> (CGImage, CGRect) {
     let perm = "see needs Screen Recording permission for this terminal/app (System Settings → Privacy & Security → Screen & System Audio Recording)"
     guard CGPreflightScreenCaptureAccess() else { throw Fail(perm) }
     let sem = DispatchSemaphore(value: 0)
@@ -13,7 +13,8 @@ func captureMainDisplay() throws -> (CGImage, CGRect) {
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, _ in content.value = c; sem.signal() }
     guard sem.wait(timeout: .now() + 4) == .success, let c = content.value else { throw Fail("screen capture timed out; \(perm)") }
     let mainID = CGMainDisplayID()
-    guard let d = c.displays.first(where: { $0.displayID == mainID }) ?? c.displays.first else { throw Fail("no display") }
+    let there = pt.flatMap { p in c.displays.first { CGDisplayBounds($0.displayID).contains(p) } }
+    guard let d = there ?? c.displays.first(where: { $0.displayID == mainID }) ?? c.displays.first else { throw Fail("no display") }
     // Leave our own drawings (overlay, agent cursor) out of the picture.
     let overlay = overlayPid() ?? -1
     let mine = c.windows.filter { w in
@@ -36,7 +37,7 @@ let seePink = CGColor(red: 1, green: 0.22, blue: 0.5, alpha: 1)
 /// Scale to at most `maxPx` on the long side and draw the element tags.
 private func tagged(_ image: CGImage, area: CGRect, frames: [Int: CGRect], maxPx: CGFloat) -> CGImage? {
     let s = min(1, maxPx / CGFloat(max(image.width, image.height)))
-    let w = Int(CGFloat(image.width) * s), h = Int(CGFloat(image.height) * s)
+    let w = max(1, Int(CGFloat(image.width) * s)), h = max(1, Int(CGFloat(image.height) * s))
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
     ctx.interpolationQuality = .high
@@ -67,10 +68,13 @@ private func tagged(_ image: CGImage, area: CGRect, frames: [Int: CGRect], maxPx
 }
 
 func see(pid: pid_t, wholeScreen: Bool) throws -> String {
+    lastFrames = [:]   // look leaves an earlier look's frames in place when the app has no window
     let text = try look(pid: pid)
     let image: CGImage, area: CGRect
     if wholeScreen {
-        (image, area) = try captureMainDisplay()
+        // With several displays, the one the app is on: its elements are the ones being tagged.
+        let f = windowOf(appElement(pid)).flatMap(frameOf)
+        (image, area) = try captureMainDisplay(containing: f.map { CGPoint(x: $0.midX, y: $0.midY) })
     } else {
         let win: (id: CGWindowID, frame: CGRect, title: String)
         do { win = try ocrWindow(pid) } catch { return text + "\n(no window to see; try: cute-desktop see screen)" }

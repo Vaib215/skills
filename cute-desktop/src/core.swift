@@ -1,0 +1,623 @@
+// Reading: the macOS accessibility tree -> one short line per useful element, and the state kept
+// between calls (which number is which element).
+import AppKit
+import ApplicationServices
+
+// MARK: - small helpers
+
+struct Fail: Error {
+    let msg: String
+    var stale = false   // the screen moved on: the caller gets the new one straight away
+    init(_ m: String, stale: Bool = false) { msg = m; self.stale = stale }
+}
+
+/// What an action can honestly claim. Exit codes: done 0, not sent (or a plain error) 1, unsure 2.
+enum Outcome: String { case done, notSent = "not_sent", unsure }
+var outcome = Outcome.done
+/// True from the moment anything (a press, a key, a click, a value) may have reached the app.
+var sent = false
+
+/// Private but stable since 10.x, and the only link between an accessibility window and its window number.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ el: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+func windowId(_ el: AXUIElement?) -> UInt32 {
+    guard let el else { return 0 }
+    var id: CGWindowID = 0
+    return _AXUIElementGetWindow(el, &id) == .success ? id : 0
+}
+
+/// A cast that can't crash when an app returns something unexpected.
+func axEl(_ v: AnyObject?) -> AXUIElement? {
+    guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+    return (v as! AXUIElement)
+}
+
+func attr(_ el: AXUIElement, _ a: String) -> AnyObject? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(el, a as CFString, &v) == .success ? v : nil
+}
+
+func attrs(_ el: AXUIElement, _ names: [String]) -> [AnyObject?] {
+    var out: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &out)
+    if err == .cannotComplete || err == .invalidUIElement { return names.map { _ in nil } }   // busy or gone: don't wait again per attribute
+    guard err == .success, let arr = out as? [AnyObject], arr.count == names.count else { return names.map { attr(el, $0) } }
+    return arr.map { v in
+        if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+        if v is NSNull { return nil }
+        return v
+    }
+}
+
+func str(_ v: AnyObject?) -> String? {
+    guard let v else { return nil }
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    if let u = v as? URL { return u.absoluteString }
+    return nil
+}
+
+func axPoint(_ v: AnyObject?) -> CGPoint? {
+    guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var p = CGPoint.zero
+    return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
+}
+
+func axSize(_ v: AnyObject?) -> CGSize? {
+    guard let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var s = CGSize.zero
+    return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
+}
+
+func clip(_ s: String, _ n: Int) -> String {
+    let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
+}
+
+func quote(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "'") + "\"" }
+
+func children(_ el: AXUIElement, role: String, kids: AnyObject?) -> [AXUIElement] {
+    if role == "AXTable" || role == "AXOutline" || role == "AXList" {
+        // Column headers (to sort, and to know what each value is) followed by the visible rows.
+        let header = axEl(attr(el, "AXHeader")).map { [$0] } ?? []
+        if let rows = attr(el, "AXVisibleRows") as? [AXUIElement], !rows.isEmpty { return header + rows }
+        // Some tables (Activity Monitor) only fill in their rows once the full row list is asked for.
+        if let all = attr(el, "AXRows") as? [AXUIElement], !all.isEmpty {
+            if let rows = attr(el, "AXVisibleRows") as? [AXUIElement], !rows.isEmpty { return header + rows }
+            return header + all   // off-screen rows get dropped by the reader
+        }
+    }
+    return (kids as? [AXUIElement]) ?? []
+}
+
+// MARK: - reading the tree
+
+final class Node {
+    let el: AXUIElement
+    let path: [Int]
+    var role = "", sub = "", title = "", desc = "", value: String? = nil, placeholder = ""
+    var frame: CGRect? = nil
+    var enabled = true, selected = false
+    var kids: [Node] = []
+    weak var parent: Node? = nil
+    init(_ el: AXUIElement, _ path: [Int]) { self.el = el; self.path = path }
+}
+
+let ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren",
+             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue"]
+
+struct Reader {
+    var count = 0
+    let limit = 5000
+    var clipRect: CGRect? = nil
+    var hasher = Hasher()
+    /// The app stopped answering partway: what was read is incomplete and must not be used.
+    var busy = false
+    private let started = Date()
+
+    init(clip: CGRect? = nil) { clipRect = clip }
+
+    mutating func read(_ el: AXUIElement, _ path: [Int] = [], depth: Int = 0) -> Node? {
+        count += 1
+        if count > limit || busy { return nil }
+        let asked = Date()
+        let v = attrs(el, ATTRS)
+        // One unanswered question means the rest would each wait as long.
+        if v[0] == nil, Date().timeIntervalSince(asked) > 1 || Date().timeIntervalSince(started) > 10 { busy = true; return nil }
+        let n = Node(el, path)
+        n.role = str(v[0]) ?? ""
+        n.sub = str(v[1]) ?? ""
+        n.title = str(v[2]) ?? ""
+        n.desc = str(v[3]) ?? ""
+        n.value = str(v[4])
+        if let p = axPoint(v[6]), let s = axSize(v[7]) { n.frame = CGRect(origin: p, size: s) }
+        n.enabled = (v[8] as? Bool) ?? true
+        n.selected = (v[9] as? Bool) ?? false
+        n.placeholder = str(v[10]) ?? ""
+        if depth == 0, clipRect == nil, let f = n.frame { clipRect = f }
+        // Closed menus (Zed keeps ~100 in its window) have no size on screen; open ones do.
+        if depth > 0, n.role == "AXMenu", (n.frame?.width ?? 0) < 1 || (n.frame?.height ?? 0) < 1 { return nil }
+        if depth > 0, let c = clipRect, let f = n.frame, f.width > 0, f.height > 0, !f.intersects(c) { return nil }
+        for s in [n.role, n.title, n.desc, n.value ?? ""] { hasher.combine(s) }
+        hasher.combine(n.enabled); hasher.combine(n.selected)
+        if depth < 60 {
+            for (i, c) in children(el, role: n.role, kids: v[5]).enumerated() {
+                if let k = read(c, path + [i], depth: depth + 1) { k.parent = n; n.kids.append(k) }
+            }
+        }
+        return n
+    }
+}
+
+// MARK: - turning nodes into short lines
+
+let SKIP_ROLES: Set<String> = ["AXScrollBar", "AXSplitter", "AXValueIndicator", "AXGrowArea", "AXMatte", "AXRuler",
+                               "AXRulerMarker", "AXLayoutItem", "AXBusyIndicator"]
+let SKIP_SUBROLES: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
+
+func shortRole(_ n: Node) -> String {
+    switch n.sub {
+    case "AXSwitch": return "switch"
+    case "AXSearchField": return "search"
+    case "AXSecureTextField": return "password"
+    case "AXTabButton": return "tab"
+    case "AXToggle": return "toggle"
+    default: break
+    }
+    switch n.role {
+    case "AXButton": return "button"
+    case "AXStaticText": return "text"
+    case "AXTextField": return "field"
+    case "AXTextArea": return "textarea"
+    case "AXCheckBox": return "checkbox"
+    case "AXRadioButton": return "radio"
+    case "AXPopUpButton": return "popup"
+    case "AXMenuButton": return "menubutton"
+    case "AXComboBox": return "combobox"
+    case "AXLink": return "link"
+    case "AXRow": return "row"
+    case "AXCell": return "cell"
+    case "AXImage": return "image"
+    case "AXSlider": return "slider"
+    case "AXIncrementor": return "stepper"
+    case "AXDisclosureTriangle": return "disclosure"
+    case "AXTabGroup": return "tabs"
+    case "AXToolbar": return "toolbar"
+    case "AXScrollArea": return "scroll"
+    case "AXWebArea": return "web"
+    case "AXHeading": return "heading"
+    case "AXWindow": return "window"
+    case "AXSheet": return "sheet"
+    case "AXPopover": return "popover"
+    case "AXMenu": return "menu"
+    case "AXMenuItem": return "menuitem"
+    case "AXOutline": return "outline"
+    case "AXTable": return "table"
+    case "AXList": return "list"
+    case "AXGroup": return "group"
+    case "AXSplitGroup": return "split"
+    case "AXRadioGroup": return "segments"
+    case "AXDateField": return "date"
+    case "AXColorWell": return "color"
+    default: return n.role.hasPrefix("AX") ? String(n.role.dropFirst(2)).lowercased() : n.role.lowercased()
+    }
+}
+
+let INTERACTIVE: Set<String> = ["button", "field", "textarea", "search", "password", "checkbox", "switch", "toggle",
+                                "radio", "tab", "popup", "menubutton", "combobox", "link", "row", "slider", "stepper",
+                                "disclosure", "menuitem", "date", "color"]
+let ALWAYS_CONTAINERS: Set<String> = ["window", "sheet", "popover", "web", "table", "outline", "list", "toolbar", "tabs", "menu"]
+let LABELED_CONTAINERS: Set<String> = ["group", "scroll", "split", "segments", "cell"]
+let VALUE_ROLES: Set<String> = ["field", "textarea", "search", "combobox", "popup", "date", "menubutton"]
+let ONOFF_ROLES: Set<String> = ["checkbox", "switch", "toggle", "radio", "disclosure"]
+
+func hasPress(_ el: AXUIElement) -> Bool {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(el, &names) == .success, let a = names as? [String] else { return false }
+    return a.contains("AXPress")
+}
+
+/// Strip invisible marks and VoiceOver-style spelled-out digits ("+ 9 1,7 4 0" -> "+9174 0").
+func tidyLabel(_ s: String) -> String {
+    var t = s
+    var digits = 0
+    if s.utf8.allSatisfy({ if $0 >= 48 && $0 <= 57 { digits += 1 }; return $0 < 128 }) == false {
+        t = String(String.UnicodeScalarView(s.unicodeScalars.filter { $0.properties.generalCategory != .format && $0 != "\u{FFFC}" }))
+        digits = t.utf8.reduce(0) { $0 + ($1 >= 48 && $1 <= 57 ? 1 : 0) }
+    }
+    if t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
+    if digits < 6 { return t }   // the pattern below is slow, and this runs for every label
+    // Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
+    while let m = t.range(of: #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#, options: .regularExpression) {
+        t.replaceSubrange(m, with: t[m].filter { $0 != " " && $0 != "," })
+    }
+    return t
+}
+
+func baseLabel(_ n: Node, _ r: String) -> String { tidyLabel(rawLabel(n, r)) }
+
+func rawLabel(_ n: Node, _ r: String) -> String {
+    if r == "text" || r == "heading" {
+        let v = n.value ?? ""
+        return !v.isEmpty ? v : (!n.title.isEmpty ? n.title : n.desc)
+    }
+    if !n.title.isEmpty { return n.title }
+    if !n.desc.isEmpty { return n.desc }
+    if VALUE_ROLES.contains(r) || r == "password" { return n.placeholder }
+    return ""
+}
+
+func descendantText(_ n: Node, limit: Int = 90) -> String {
+    var parts: [String] = []
+    var total = 0
+    func walk(_ x: Node) {
+        if total > limit { return }
+        let r = shortRole(x)
+        if (r == "field" || r == "cell"), let v = x.value, !v.isEmpty {
+            let t = tidyLabel(v).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, parts.last != t { parts.append(t); total += t.count + 3 }
+            return
+        }
+        if r == "text" || r == "heading" || (r == "image" && !x.desc.isEmpty) || ((r == "field" || r == "cell") && !(x.value ?? "").isEmpty) {
+            let t = baseLabel(x, r).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, parts.last != t { parts.append(t); total += t.count + 3 }
+        }
+        for k in x.kids { walk(k) }
+    }
+    for k in n.kids { walk(k) }
+    return parts.joined(separator: " · ")
+}
+
+/// The name an element is shown with and found again by. `interactive` = it can be acted on.
+func itemLabel(_ n: Node, _ r: String, interactive: Bool) -> String {
+    var label = baseLabel(n, r)
+    if r == "text" || r == "heading" { return label.trimmingCharacters(in: .whitespacesAndNewlines) }
+    if label.isEmpty, interactive || r == "row" { label = descendantText(n, limit: r == "row" ? 140 : 90) }
+    if label.isEmpty, interactive {
+        if let h = str(attr(n.el, "AXHelp")), !h.isEmpty { label = tidyLabel(h) }
+        else if let e = axEl(attr(n.el, "AXTitleUIElement")) { label = tidyLabel(str(attr(e, "AXValue")) ?? str(attr(e, "AXTitle")) ?? "") }
+    }
+    return label
+}
+
+/// The same, for an element found again later.
+func liveLabel(_ n: Node) -> String {
+    let r = shortRole(n)
+    return itemLabel(n, r, interactive: INTERACTIVE.contains(r) || ["image", "cell", "group"].contains(r))
+}
+
+/// Are these still the words beside it? In a table row they must be the same; elsewhere a counter may tick.
+func sameSurroundings(_ n: Node, _ was: String, unique: Bool) -> Bool {
+    let now = nearbyText(n)
+    if now == was { return true }
+    var up = n.parent, inRow = false
+    while let p = up { if ["AXRow", "AXCell"].contains(p.role) { inRow = true }; up = p.parent }
+    if inRow || !unique { return false }
+    func words(_ s: String) -> String { s.filter { !$0.isNumber && !",.".contains($0) } }
+    return !words(was).trimmingCharacters(in: .whitespaces).isEmpty && words(now) == words(was)
+}
+
+/// The words next to an element ("Alice" beside a "Delete" button), to tell same-named ones apart.
+/// Empty when nothing close by names it.
+func nearbyText(_ n: Node) -> String {
+    var skip = n, up = n.parent
+    for _ in 0..<6 {
+        guard let box = up, !["AXWindow", "AXWebArea"].contains(box.role) else { return "" }
+        var parts: [String] = [], total = 0
+        func walk(_ x: Node) {
+            if x === skip || total > 200 { return }
+            let r = shortRole(x)
+            if r == "text" || r == "heading" {
+                let t = itemLabel(x, r, interactive: false)
+                if !t.isEmpty { parts.append(t); total += t.count }
+            } else if !VALUE_ROLES.contains(r) { x.kids.forEach(walk) }   // what's typed in a field isn't a name
+        }
+        box.kids.forEach(walk)
+        if total > 200 { return "" }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        skip = box; up = box.parent
+    }
+    return ""
+}
+
+final class Item {
+    let node: Node
+    let role: String
+    let label: String
+    let needsId: Bool
+    var kids: [Item] = []
+    var id = 0
+    var collapsed = 0
+    var interactive = false
+    var selected = false
+    var hint = ""
+    init(_ n: Node, _ r: String, _ l: String, _ needsId: Bool) { node = n; role = r; label = l; self.needsId = needsId }
+    var size: Int { 1 + (collapsed > 0 ? 0 : kids.reduce(0) { $0 + $1.size }) }
+}
+
+func isText(_ it: Item) -> Bool { it.role == "text" || it.role == "heading" }
+
+/// Remove text lines (they were folded into a parent's label); keep interactive things inside.
+func dropTexts(_ items: [Item]) -> [Item] {
+    items.flatMap { it -> [Item] in
+        if isText(it) { return [] }
+        it.kids = dropTexts(it.kids)
+        if !INTERACTIVE.contains(it.role) && !it.interactive && it.kids.isEmpty { return [] }
+        return [it]
+    }
+}
+
+/// `look <row>`: show its editable fields too, so they can be typed into.
+var keepRowFields = false
+
+func build(_ n: Node) -> [Item] {
+    if SKIP_ROLES.contains(n.role) || SKIP_SUBROLES.contains(n.sub) { return [] }
+    let r = shortRole(n)
+    if r == "text" || r == "heading" {
+        let t = itemLabel(n, r, interactive: false)
+        let inner = n.kids.flatMap { build($0) }.filter { !isText($0) }
+        return (t.isEmpty ? [] : [Item(n, r, t, t.count > 120)]) + inner
+    }
+    var kids: [Item] = []
+    for c in n.kids { kids += build(c) }
+    var interactive = INTERACTIVE.contains(r)
+    // A pressable group/cell/image counts only if nothing inside it is already clickable (a card, an icon).
+    if !interactive, ["image", "cell", "group"].contains(r), !kids.contains(where: { $0.interactive || hasInteractive($0) }),
+       hasPress(n.el) {
+        interactive = true
+    }
+    let own = baseLabel(n, r)
+    let label = itemLabel(n, r, interactive: interactive)
+    // A table row's cells are now in its label: drop the cell text and read-only cell fields.
+    if own.isEmpty, !label.isEmpty { kids = dropTexts(kids).filter { !(r == "row" && $0.role == "field" && !keepRowFields) } }
+    // A clickable wrapper with no name at all can't be told apart from its neighbours: skip it.
+    if interactive, label.isEmpty, ["image", "cell", "group"].contains(r) { interactive = false }
+    let show = interactive || ALWAYS_CONTAINERS.contains(r) && !kids.isEmpty
+        || LABELED_CONTAINERS.contains(r) && !label.isEmpty && !kids.isEmpty
+    if !show { return kids }
+    let it = Item(n, r, label, true)
+    it.interactive = interactive
+    // Drop children that only repeat this element's label; unwrap same-label wrappers.
+    let value = n.value.map(tidyLabel) ?? ""
+    it.kids = kids.flatMap { k -> [Item] in
+        if isText(k), k.label == label || (!value.isEmpty && k.label == value) { return [] }
+        if k.label == label, !k.interactive || interactive { return k.kids }
+        return [k]
+    }
+    // A nameless row/cell around one control is just that control (keep the row's selection).
+    if label.isEmpty, !VALUE_ROLES.contains(r) {
+        if it.kids.isEmpty, ["row", "cell", "group", "image"].contains(r) { return [] }
+        if it.kids.count == 1, it.kids[0].interactive {
+            if n.selected { it.kids[0].selected = true }
+            return it.kids
+        }
+    }
+    disambiguate(&it.kids)
+    // A plain wrapper with one child adds nothing.
+    if !interactive, it.kids.count == 1, !ALWAYS_CONTAINERS.contains(r) || it.kids[0].role == r { return it.kids }
+    return [it]
+}
+
+/// Buttons that share a name ("Show Detail") get the text just before them as a hint.
+func disambiguate(_ kids: inout [Item]) {
+    var counts: [String: Int] = [:]
+    for k in kids where k.interactive && !k.label.isEmpty { counts[k.label, default: 0] += 1 }
+    var absorbed = Set<Int>()
+    for (i, k) in kids.enumerated() where k.interactive && (counts[k.label] ?? 0) > 1 && i > 0 {
+        let prev = kids[i - 1]
+        if isText(prev) { k.hint = prev.label; absorbed.insert(i - 1) }
+    }
+    kids = kids.enumerated().filter { !absorbed.contains($0.offset) }.map { $0.element }
+}
+
+func hasInteractive(_ it: Item) -> Bool { it.kids.contains { $0.interactive || hasInteractive($0) } }
+
+func line(_ it: Item, depth: Int) -> String {
+    let pad = String(repeating: "  ", count: depth)
+    if it.role == "text" || it.role == "heading" {
+        let t = quote(clip(it.label, 120))
+        let head = it.role == "heading" ? "heading " : ""
+        return pad + (it.id > 0 ? "\(it.id) \(head)" : head) + t
+    }
+    var s = pad + "\(it.id) \(it.role)"
+    if !it.label.isEmpty { s += " " + quote(clip(it.label, 80)) }
+    if !it.hint.isEmpty { s += " (" + clip(it.hint, 50) + ")" }
+    let n = it.node
+    if VALUE_ROLES.contains(it.role), let v = n.value.map(tidyLabel), !v.isEmpty, v != it.label { s += " = " + quote(clip(v, 60)) }
+    if ["slider", "stepper"].contains(it.role) {
+        let mm = attrs(n.el, ["AXValue", "AXMinValue", "AXMaxValue"]).map { ($0 as? NSNumber)?.doubleValue }
+        func f(_ d: Double) -> String { d == d.rounded() ? (Int(exactly: d).map(String.init) ?? String(format: "%g", d)) : String(format: "%.2f", d) }
+        if let v = mm[0] { s += " = " + f(v) }
+        if let lo = mm[1], let hi = mm[2] { s += " (\(f(lo))–\(f(hi)))" }
+    }
+    var st: [String] = []
+    if ONOFF_ROLES.contains(it.role), n.value == "1" { st.append("on") }
+    if n.selected || it.selected { st.append("selected") }
+    if !n.enabled { st.append("disabled") }
+    if !st.isEmpty { s += " [" + st.joined(separator: ",") + "]" }
+    if it.collapsed > 0 { s += " …+\(it.collapsed)" }
+    return s
+}
+
+func collapse(_ roots: [Item], budget: Int) {
+    var total = roots.reduce(0) { $0 + $1.size }
+    while total > budget {
+        var best: Item? = nil
+        var bestSize = 1
+        func scan(_ it: Item, _ depth: Int) {
+            if it.collapsed > 0 { return }
+            let sz = it.size
+            if depth > 0 || roots.count > 1, !it.kids.isEmpty, sz > bestSize { best = it; bestSize = sz }
+            for k in it.kids { scan(k, depth + 1) }
+        }
+        for r in roots { scan(r, 0) }
+        guard let b = best else { break }
+        // collapse the biggest subtree's deepest big child first so the outline keeps its structure
+        var target = b
+        while let big = target.kids.filter({ !$0.kids.isEmpty && $0.collapsed == 0 }).max(by: { $0.size < $1.size }),
+              total - (big.size - 1) <= budget - 0, big.size > 1 {
+            target = big
+        }
+        let before = target.size
+        target.collapsed = target.kids.reduce(0) { $0 + $1.size }
+        total -= before - 1
+    }
+}
+
+// MARK: - state between calls
+
+struct Ref: Codable {
+    let p: [Int]; let r: String; let l: String
+    var pid: Int32? = nil      // owner, when it isn't the current app (menu bar items)
+    var root: String? = nil    // "extras" = the right side of the menu bar, "ocr" = text read from a screenshot
+    var w: UInt32? = nil       // the window it was seen in
+    var k: Int? = nil          // how many elements had this name, when it wasn't the only one (or has none)
+    var c: String? = nil       // the words next to it, for those
+    var f: [Double]? = nil     // screen frame (x, y, w, h) for ocr items, which have no accessibility element
+}
+struct State: Codable {
+    var pid: Int32 = 0
+    var app = ""
+    var window = ""
+    var next = 1
+    var refs: [String: Ref] = [:]
+    var screen = ""
+    var front: Int32? = nil   // the app in front when the last command ended
+    var wid: UInt32? = nil    // the window last shown
+    var pinned: Bool? = nil   // chosen with --window: stay on it
+    var at: Double? = nil     // when the last command ended
+}
+
+/// Remember which app the user had in front, to notice when they switch apps between commands.
+func rememberFront() {
+    var st = loadState()
+    if let f = frontPid() { st.front = f }
+    st.at = Date().timeIntervalSince1970
+    saveState(st)
+}
+
+/// CUTE_DESKTOP_STATE lets parallel callers (batch runs, the voice agent) keep separate element ids.
+/// CUTE_DESKTOP_WORKER names a parallel worker: it gets its own state file and its own cursor.
+let workerName = ProcessInfo.processInfo.environment["CUTE_DESKTOP_WORKER"] ?? ""
+let stateURL = ProcessInfo.processInfo.environment["CUTE_DESKTOP_STATE"].map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+        workerName.isEmpty ? ".cute-desktop/state.json" : ".cute-desktop/state-\(workerName).json")
+
+func loadState() -> State {
+    guard let d = try? Data(contentsOf: stateURL), let s = try? JSONDecoder().decode(State.self, from: d) else { return State() }
+    return s
+}
+
+func saveState(_ s: State) {
+    try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
+    try? JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
+    chmod(stateURL.path, 0o600)
+}
+
+// MARK: - apps and windows
+
+func regularApps() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+}
+
+/// App names can carry invisible marks (WhatsApp's is "\u{200E}WhatsApp").
+func appName(_ a: NSRunningApplication) -> String {
+    String(String.UnicodeScalarView((a.localizedName ?? "").unicodeScalars.filter { $0.properties.generalCategory != .format }))
+}
+
+let cleanName = appName
+
+func findRunning(_ name: String, exact: Bool = false) -> NSRunningApplication? {
+    let q = name.lowercased()
+    guard !q.isEmpty else { return nil }
+    let apps = regularApps()
+    let all = NSWorkspace.shared.runningApplications
+    return apps.first { appName($0).lowercased() == q || $0.bundleIdentifier?.lowercased() == q }
+        ?? { let hits = exact ? [] : apps.filter { appName($0).lowercased().hasPrefix(q) }; return hits.count == 1 ? hits[0] : nil }()
+        // Background/agent apps (Control Center, menu bar apps) — but only real .app bundles: helpers like
+        // ShortcutsViewService.xpc share their app's display name and can't be "opened".
+        ?? all.first { ($0.bundleURL?.pathExtension == "app") && (appName($0).lowercased() == q || $0.bundleIdentifier?.lowercased() == q) }
+}
+
+private var appCache: [pid_t: AXUIElement] = [:]
+func appElement(_ pid: pid_t) -> AXUIElement {
+    if let a = appCache[pid] { return a }
+    let a = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(a, 1.5)
+    AXUIElementSetAttributeValue(a, "AXManualAccessibility" as CFString, kCFBooleanTrue) // Electron/Chromium
+    // Firefox-based browsers (Zen, Firefox) show their pages only once an assistive app asks.
+    if isGecko(pid) { AXUIElementSetAttributeValue(a, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+    appCache[pid] = a
+    return a
+}
+
+func isChromium(_ pid: pid_t) -> Bool {
+    guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() else { return false }
+    return ["com.google.chrome", "org.chromium", "com.brave.browser", "com.microsoft.edgemac", "com.vivaldi", "company.thebrowser", "com.operasoftware"].contains { id.hasPrefix($0) }
+}
+
+private var geckoCache: [pid_t: Bool] = [:]
+func isGecko(_ pid: pid_t) -> Bool {
+    if let v = geckoCache[pid] { return v }
+    let url = NSRunningApplication(processIdentifier: pid)?.bundleURL
+    let v = url.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/MacOS/XUL").path) } ?? false
+    geckoCache[pid] = v
+    return v
+}
+
+/// Every window of an app; throws when the app doesn't answer, so "busy" is never read as "no window".
+func windowsOf(_ app: AXUIElement) throws -> [AXUIElement] {
+    var v: CFTypeRef?
+    let e = AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &v)
+    if e == .cannotComplete { throw Fail("the app isn't responding right now") }
+    var wins = (v as? [AXUIElement]) ?? []
+    // The list leaves out windows on other Spaces (someone working full screen); the app still names its front one.
+    for w in [axEl(attr(app, "AXFocusedWindow")), axEl(attr(app, "AXMainWindow"))].compactMap({ $0 }) where !wins.contains(where: { CFEqual($0, w) }) { wins.append(w) }
+    return wins
+}
+
+/// The window chosen with --window (now or in an earlier call).
+var pinnedWid: UInt32? = nil
+
+func focusedWindow(_ app: AXUIElement) -> AXUIElement? { axEl(attr(app, "AXFocusedWindow")) ?? axEl(attr(app, "AXMainWindow")) }
+
+func windowOf(_ app: AXUIElement, title: String? = nil) -> AXUIElement? {
+    let wins = (try? windowsOf(app)) ?? []
+    if let title, !title.isEmpty, let w = wins.first(where: { str(attr($0, "AXTitle")) == title }) { return w }
+    if let pinnedWid, let w = wins.first(where: { windowId($0) == pinnedWid }) { return w }
+    return focusedWindow(app) ?? wins.first
+}
+
+/// The app commands act on: --app, else the app from the last call, else the frontmost app.
+/// `input` = something will be sent there, so there must be no doubt about which app is meant.
+func targetPid(_ appName: String?, input: Bool = false) throws -> pid_t {
+    if let appName {
+        if appName.lowercased() == "front", let f = frontPid() { return f }
+        guard let a = findRunning(appName) else { throw Fail("app \(quote(appName)) is not running (or several match); use: open \(appName)") }
+        return a.processIdentifier
+    }
+    let st = loadState()
+    let alive = st.pid > 0 && NSRunningApplication(processIdentifier: st.pid) != nil
+    // Its app is gone: never let input fall through to whatever is in front.
+    if input, st.pid > 0, !alive { throw Fail("\(quote(st.app)) has quit; run look, or add --app") }
+    // The user switched apps since our last command. With --front we work where they are ("do this
+    // here"); in the background they're just getting on with their own things, unless it's been a while.
+    if let f = frontPid(), let was = st.front, f != was, f != st.pid {
+        if !strictBackground { return f }
+        if !alive { return f }
+        if Date().timeIntervalSince1970 - (st.at ?? 0) > 300 {
+            if input {
+                let now = NSRunningApplication(processIdentifier: f).map(cleanName) ?? "another app"
+                throw Fail("not clear which app: last used \(quote(st.app)), but \(quote(now)) is in front now; run look, or add --app")
+            }
+            return f
+        }
+    }
+    if alive { return st.pid }
+    // Nothing chosen yet: reading the front app is fine, but input there would land in whatever the user is doing.
+    if input, strictBackground { throw Fail("no app chosen yet, so this would go into whatever the user has in front; open or look at an app first, or add --app") }
+    guard let f = frontPid() else { throw Fail("no frontmost app") }
+    return f
+}

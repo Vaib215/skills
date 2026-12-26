@@ -32,10 +32,19 @@ let buildStamp: String = {
     return String(Int(m))
 }()
 
+/// Is this process one of our helpers? The pid file outlives them (idle exit, reboot) and macOS hands
+/// old pids to other programs, which must never be signalled.
+private func isHelper(_ p: pid_t) -> Bool {
+    var buf = [CChar](repeating: 0, count: 4096)
+    guard p > 1, proc_pidpath(p, &buf, UInt32(buf.count)) > 0 else { return false }
+    let name = (String(cString: buf) as NSString).lastPathComponent
+    return name == "cute-desktop" || name == selfURL.lastPathComponent
+}
+
 func overlayPid() -> pid_t? {
     guard let s = try? String(contentsOf: overlayPidURL, encoding: .utf8) else { return nil }
     let parts = s.split(separator: " ").map(String.init)
-    guard let p = parts.first.flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), kill(p, 0) == 0 else { return nil }
+    guard let p = parts.first.flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), kill(p, 0) == 0, isHelper(p) else { return nil }
     if parts.count < 2 || parts[1].trimmingCharacters(in: .whitespacesAndNewlines) != buildStamp {
         kill(p, SIGTERM)   // from an older build
         return nil
@@ -56,8 +65,9 @@ func ensureOverlay() throws {
     // Kill any stray helpers (older builds, lost pid files).
     let k = Process()
     k.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-    k.arguments = ["-9", "-f", "cute-desktop overlay-daemon"]
-    try? k.run(); k.waitUntilExit()
+    // Anchored: an editor or shell that merely mentions these words on its command line isn't ours.
+    k.arguments = ["-9", "-f", "^/.*cute-desktop overlay-daemon$"]
+    if (try? k.run()) != nil { k.waitUntilExit() }
     try? FileManager.default.removeItem(at: overlayPidURL)
     let exe = selfURL.path
     var attr: posix_spawnattr_t? = nil
@@ -69,7 +79,8 @@ func ensureOverlay() throws {
     sigaddset(&defaults, SIGTERM)
     sigaddset(&defaults, SIGINT)
     posix_spawnattr_setsigdefault(&attr, &defaults)
-    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF))
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF
+        | POSIX_SPAWN_CLOEXEC_DEFAULT))   // or it keeps focus.lock held if we die while holding it
     var fa: posix_spawn_file_actions_t? = nil
     posix_spawn_file_actions_init(&fa)
     for fd: Int32 in [0, 1, 2] { posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0) }
@@ -80,8 +91,9 @@ func ensureOverlay() throws {
     posix_spawn_file_actions_destroy(&fa)
     posix_spawnattr_destroy(&attr)
     guard rc == 0 else { throw Fail("could not start the overlay (\(rc))") }
-    for _ in 0..<40 {
+    for _ in 0..<100 {   // a busy Mac can take a few seconds
         if overlayPid() == pid { usleep(80_000); return }
+        if waitpid(pid, nil, WNOHANG) == pid { break }   // it died
         usleep(50_000)
     }
     throw Fail("overlay did not start")
@@ -98,7 +110,8 @@ func sendOverlay(_ cmd: OverlayCmd, start: Bool = true) throws {
 func target(_ id: Int) throws -> Target {
     let st = loadState()
     // OCR items have no accessibility element: draw at their saved screen frame.
-    if let ref = st.refs[String(id)], ref.root == "ocr", let f = ref.f {
+    if let ref = st.refs[String(id)], ref.root == "ocr" {
+        let f = try ocrFrame(ref, st)
         return Target(ref: nil, pid: ref.pid ?? st.pid, window: st.window, frame: f)
     }
     let (el, ref, pid) = try resolve(id)
@@ -107,20 +120,28 @@ func target(_ id: Int) throws -> Target {
 }
 
 func annotate(_ op: String, ids: [Int], text: String?, seconds: Double?) throws -> String {
+    let st = loadState()
+    let refs = st.refs
+    for id in ids where refs[String(id)] == nil { throw Fail("no element \(id); run look") }   // before switching apps
     // Drawings are for the user to see: bring the app forward unless --bg (menu bar items are always visible).
-    if !strictBackground, !ids.isEmpty {
-        let st = loadState()
-        let ref = st.refs[String(ids[0])]
-        if ref?.root != "extras", st.pid > 0, frontPid() != st.pid {
-            bringToFront(st.pid)
-            for _ in 0..<20 where frontPid() != st.pid { usleep(25_000) }
-            usleep(150_000)
+    let first = ids.first.flatMap { refs[String($0)] }
+    if !explicitBackground, let first, first.root != "extras" {
+        let pid = first.pid ?? st.pid
+        if pid > 0, frontPid() != pid {
+            try withFocusLock {   // another worker may be typing into the app that's in front
+                bringToFront(pid)
+                for _ in 0..<20 where frontPid() != pid { usleep(25_000) }
+                usleep(150_000)
+            }
         }
     }
     let targets = try ids.map(target)
     try sendOverlay(OverlayCmd(op: op, text: text, targets: targets, seconds: seconds, worker: workerName))
-    let refs = loadState().refs
-    let names = ids.map { id in "\(id) \(quote(clip(refs[String(id)]?.l ?? "", 40)))" }.joined(separator: ", ")
+    var names = ids.map { id in "\(id) \(quote(clip(refs[String(id)]?.l ?? "", 40)))" }.joined(separator: ", ")
+    if first?.root != "extras", let t = targets.first,
+       !pointVisible(CGPoint(x: t.frame[0] + t.frame[2] / 2, y: t.frame[1] + t.frame[3] / 2), pid: t.pid) {
+        names += " (its window is covered or hidden, so the user can't see the element)"
+    }
     switch op {
     case "point": return "pointing at \(names)"
     case "highlight": return "highlighted \(names)"
@@ -169,7 +190,12 @@ func pointVisible(_ p: CGPoint, pid: pid_t) -> Bool {
         if ((w[kCGWindowLayer as String] as? Int) ?? 0) != 0 { continue }
         return false
     }
-    return true
+    // No window there at all: minimized, hidden or on another Space. Menu bar items and Finder's
+    // desktop icons are the exceptions, they have no window of their own in this list.
+    if NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" { return true }
+    var display: CGDirectDisplayID = 0, n: UInt32 = 0
+    guard CGGetDisplaysWithPoint(p, 1, &display, &n) == .success, n > 0 else { return false }
+    return p.y - CGDisplayBounds(display).minY < 40
 }
 
 /// "cmd+shift+t" -> "⌘ ⇧ T"
@@ -252,6 +278,7 @@ final class OverlayView: NSView {
     /// Screen point (top-left origin) of this view's top-left corner.
     var origin = CGPoint.zero
     var mainTop = CGPoint.zero  // where notes go
+    var screens: [CGRect] = []  // every screen, in this view's coordinates
     override var isFlipped: Bool { true }
 
     func local(_ f: [Double]) -> CGRect {
@@ -410,7 +437,7 @@ final class OverlayView: NSView {
         // White text over a soft, feathered shade: reads on any background, even video that moves
         // after the spot was picked. No edges, so it doesn't look like a card.
         let layers = 24
-        let each: CGFloat = (tone == "light" ? 0.034 : 0.026) * a
+        let each: CGFloat = (tone == "backed" ? 0.075 : tone == "light" ? 0.034 : 0.026) * a   // backed: over busy content
         for i in 0..<layers {
             let grow = CGFloat(layers - i) * 1.6
             let rr = r.insetBy(dx: -8 - grow, dy: -4 - grow * 0.75)
@@ -447,19 +474,21 @@ final class OverlayView: NSView {
         guard !text.isEmpty else { return }
         let size = bubbleSize(text)
         let gap: CGFloat = 70
+        // Stay on the element's own screen.
+        let bounds = screens.first { $0.contains(CGPoint(x: r.midX, y: r.midY)) } ?? self.bounds
         var box: CGRect
         var from: CGPoint, to: CGPoint
-        if r.midX > bounds.midX, r.minX - gap - size.width > 8 {        // bubble on the left
+        if r.midX > bounds.midX, r.minX - gap - size.width > bounds.minX + 8 {        // bubble on the left
             box = CGRect(x: r.minX - gap - size.width, y: r.midY - size.height / 2, width: size.width, height: size.height)
             from = CGPoint(x: box.maxX, y: box.midY); to = CGPoint(x: r.minX - 8, y: r.midY)
         } else if r.maxX + gap + size.width < bounds.maxX - 8 {          // on the right
             box = CGRect(x: r.maxX + gap, y: r.midY - size.height / 2, width: size.width, height: size.height)
             from = CGPoint(x: box.minX, y: box.midY); to = CGPoint(x: r.maxX + 8, y: r.midY)
         } else {                                                         // below
-            box = CGRect(x: max(8, r.midX - size.width / 2), y: r.maxY + gap * 0.7, width: size.width, height: size.height)
+            box = CGRect(x: max(bounds.minX + 8, min(r.midX - size.width / 2, bounds.maxX - size.width - 8)), y: r.maxY + gap * 0.7, width: size.width, height: size.height)
             from = CGPoint(x: box.midX, y: box.minY); to = CGPoint(x: r.midX, y: r.maxY + 8)
         }
-        box.origin.y = min(max(box.origin.y, 30), bounds.maxY - box.height - 8)
+        box.origin.y = min(max(box.origin.y, bounds.minY + 30), bounds.maxY - box.height - 8)
         if box.minY > to.y || box.maxY < to.y { from.y = box.midY }
         arrow(from, to, a)
         bubble(text, box, a)
@@ -481,20 +510,27 @@ final class OverlayView: NSView {
     }
 }
 
+/// One screen's part of the drawing.
+final class ScreenView: NSView {
+    let all: OverlayView
+    let part: CGRect   // this screen, in `all`'s coordinates
+    init(_ all: OverlayView, _ part: CGRect) { self.all = all; self.part = part; super.init(frame: CGRect(origin: .zero, size: part.size)) }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirty: NSRect) {
+        let t = NSAffineTransform()
+        t.translateX(by: -part.minX, yBy: -part.minY)
+        t.concat()
+        all.draw(part)
+    }
+}
+
 final class OverlayDaemon: NSObject {
-    var window: NSWindow!
-    let view = OverlayView()
+    var windows: [NSWindow] = []
+    let view = OverlayView()   // draws everything, in one space covering all screens; shown through a window per screen
     var lastActivity = Date()
 
     func start() {
-        window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        window.contentView = view
         layout()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.layout()
@@ -511,30 +547,64 @@ final class OverlayDaemon: NSObject {
         try? "\(getpid()) \(buildStamp)".write(to: overlayPidURL, atomically: true, encoding: .utf8)
     }
 
-    /// One window covering every screen. Cocoa uses bottom-left coordinates, AX top-left.
+    /// One window per screen: with "Displays have separate Spaces" (the default) a window spanning
+    /// screens shows on only one of them. Cocoa uses bottom-left coordinates, AX top-left.
     func layout() {
         let screens = NSScreen.screens
         guard let main = screens.first else { return }
         let union = screens.reduce(CGRect.null) { $0.union($1.frame) }
-        window.setFrame(union, display: true)
         view.frame = CGRect(origin: .zero, size: union.size)
         view.origin = CGPoint(x: union.minX, y: main.frame.maxY - union.maxY)
         let menuBar = main.frame.maxY - main.visibleFrame.maxY
         view.mainBottom = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + (main.frame.maxY - main.visibleFrame.minY))
         view.mainTop = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + menuBar + 14)
+        view.screens = screens.map { CGRect(x: $0.frame.minX - union.minX, y: union.maxY - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height) }
+        windows.forEach { $0.orderOut(nil) }
+        windows = zip(screens, view.screens).map { screen, part in
+            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.hasShadow = false
+            w.ignoresMouseEvents = true
+            w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
+            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            w.contentView = ScreenView(view, part)
+            w.setFrame(screen.frame, display: false)
+            return w
+        }
+        if !view.marks.isEmpty { show() }
     }
+
+    func show() { windows.forEach { $0.orderFrontRegardless() }; redraw() }
+    func redraw() { windows.forEach { $0.contentView?.needsDisplay = true } }
 
     func handle(_ c: OverlayCmd) {
         lastActivity = Date()
         switch c.op {
         case "clear":
-            view.marks.removeAll()
+            // From a worker's `guide`: only its own drawings. The `clear` command names no worker: everything.
+            view.marks.removeAll { c.worker == nil || $0.worker == c.worker }
         case "spotlight", "note":
             view.marks.removeAll { $0.op == c.op }
             view.marks.append(Mark(c))
         case "tell":   // one on-screen answer per worker; an empty one just removes it
             view.marks.removeAll { $0.op == "tell" && $0.worker == (c.worker ?? "") }
-            if !(c.text ?? "").isEmpty { view.marks.append(Mark(c)) }
+            if !(c.text ?? "").isEmpty {
+                let m = Mark(c)
+                // The spot was picked without seeing other workers' answers: move below any in the way.
+                let others = view.marks.filter { $0.op == "tell" }.compactMap { $0.targets.first.map { view.local($0.frame) } }
+                if let f = m.targets.first?.frame, f.count == 4 {
+                    var r = view.local(f)
+                    let screen = view.screens.first { $0.intersects(r) } ?? view.bounds
+                    for _ in 0...others.count {
+                        guard let o = others.first(where: { $0.insetBy(dx: -20, dy: -20).intersects(r) }) else { break }
+                        r.origin.y = o.maxY + 21
+                    }
+                    if r.maxY < screen.maxY { m.targets[0].frame[1] = Double(r.minY + view.origin.y) }
+                }
+                view.marks.append(m)
+            }
         case "act":
             view.marks.append(Mark(c))
             let cur = view.cursor(c.worker ?? "")
@@ -555,8 +625,7 @@ final class OverlayDaemon: NSObject {
         default:
             view.marks.append(Mark(c))
         }
-        if !view.marks.isEmpty { window.orderFrontRegardless() }
-        view.needsDisplay = true
+        if view.marks.isEmpty { redraw() } else { show() }
     }
 
     func tick() {
@@ -564,9 +633,9 @@ final class OverlayDaemon: NSObject {
         let before = view.marks.count
         view.marks.removeAll { $0.dies < now }
         let cursorVisible = view.anyCursorVisible
-        if !view.marks.isEmpty || before != 0 || cursorVisible { view.needsDisplay = true }
+        if !view.marks.isEmpty || before != 0 || cursorVisible { redraw() }
         if view.marks.isEmpty && !cursorVisible {
-            if window.isVisible { window.orderOut(nil) }
+            for w in windows where w.isVisible { w.orderOut(nil) }
             if now.timeIntervalSince(lastActivity) > 600 { exit(0) }
         } else {
             lastActivity = now
@@ -602,32 +671,60 @@ var guideActive = false
 
 func guide(_ id: Int, _ text: String, timeout: Double) throws -> String {
     let st0 = loadState()
-    let before = st0.screen
-    let pid = st0.pid
-    let label = st0.refs[String(id)]?.l ?? ""
+    guard let ref = st0.refs[String(id)] else { throw Fail("no element \(id); run look") }
+    let pid = ref.pid ?? st0.pid
+    let home = frontPid()   // often the app running us: going back to it isn't the step
     _ = try annotate("point", ids: [id], text: text, seconds: timeout + 1)
     guideActive = true
+    defer {   // also when something below fails: never leave the arrow up
+        try? sendOverlay(OverlayCmd(op: "clear", worker: workerName), start: false)
+        guideActive = false
+    }
+    let front0 = frontPid()
+    // Compare with the screen as it is now. The saved one may be older, or a different kind of read
+    // (ocr, menu bar, --all), and would look like the user had already acted.
+    let isOcr = ref.root == "ocr"
+    var watch = [pid]
+    if ref.root == "extras" {   // the panel a menu bar item opens may belong to one of these (see popupOwner)
+        watch += NSWorkspace.shared.runningApplications
+            .filter { ["com.apple.controlcenter", "com.apple.notificationcenterui"].contains($0.bundleIdentifier?.lowercased() ?? "") }
+            .map { $0.processIdentifier }.filter { $0 != pid }
+    }
+    var base: [pid_t: String] = [:]
+    let shot = isOcr ? windowThumb(pid) : nil
+    if !isOcr { for p in watch { base[p] = try? look(pid: p) } }
+    let msg = "the user acted (pointer was on \(id) \(quote(clip(ref.l, 40))))"
     let start = Date()
-    var result: String? = nil
     while Date().timeIntervalSince(start) < timeout {
         usleep(400_000)
+        if kill(pid, 0) != 0, errno == ESRCH { return msg + "\nthe app has quit" }
+        var hit: pid_t? = nil
         // The user may have switched to another app; follow it (but not to the terminal running us).
-        var target = pid
-        if let f = frontPid(), f != pid, let app = NSRunningApplication(processIdentifier: f),
+        if let f = frontPid(), f != pid, f != front0, f != home, let app = NSRunningApplication(processIdentifier: f),
            app.activationPolicy == .regular, !TERMINALS.contains(appName(app)) {
-            target = f
+            hit = f
+        } else if isOcr {
+            if thumbsDiffer(shot, windowThumb(pid)) { hit = pid }
+        } else {
+            for p in watch {
+                guard let cur = try? look(pid: p) else { continue }   // window closing or app busy: look again
+                if let b = base[p], b != cur { hit = p; break }
+                base[p] = cur
+            }
         }
-        let cur = try look(pid: target)
-        if cur != before || target != pid {
-            result = try settleThenLook(target, "the user acted (pointer was on \(id) \(quote(clip(label, 40))))")
-            break
-        }
+        guard let hit else { continue }
+        // look saved the changed screen; forget it, or the settle below reports that nothing changed.
+        // Inside a chain the later steps use the numbers it was planned from.
+        var st = quietSettle ? st0 : loadState()
+        st.screen = ""
+        saveState(st)
+        guard isOcr, hit == pid else { return try settleThenLook(hit, msg) }
+        let screen = try ocrLook(pid: pid)
+        if quietSettle { st.screen = screen; saveState(st) }
+        return msg + "\n" + screen
     }
-    try? sendOverlay(OverlayCmd(op: "clear"), start: false)
-    if let result { return result }
-    // Put the old ids back so the model can keep using them.
-    var st = loadState(); st.refs = st0.refs; st.next = st0.next; st.screen = st0.screen; saveState(st)
-    return "timed out: the user didn't act within \(Int(timeout)) s (pointer removed)"
+    saveState(st0)   // put the old ids back so the model can keep using them
+    throw Fail("timed out: the user didn't act within \(Int(timeout)) s (pointer removed)")
 }
 
 /// This binary's real path. Not Bundle.main: inside an app bundle (Cute Touch ships a copy) that is

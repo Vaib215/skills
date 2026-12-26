@@ -24,19 +24,28 @@ private struct Gray {
         h = max(1, Int(Double(img.height) * Double(width) / Double(img.width)))
         px = [Float](repeating: 0, count: w * h)
         var bytes = [UInt8](repeating: 0, count: w * h)
-        guard let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        ctx.interpolationQuality = .medium
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        // CGContext rows start at the bottom: flip to top-left order.
-        for y in 0..<h { for x in 0..<w { px[y * w + x] = Float(bytes[(h - 1 - y) * w + x]) / 255 } }
+        let (cols, rows) = (w, h)
+        let ok = bytes.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: cols, height: rows, bitsPerComponent: 8, bytesPerRow: cols,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: cols, height: rows))
+            return true
+        }
+        guard ok else { return nil }
+        // The bitmap's first row in memory is the top of the picture, so no flip.
+        for i in 0..<(w * h) { px[i] = Float(bytes[i]) / 255 }
     }
     subscript(x: Int, y: Int) -> Float { px[y * w + x] }
 }
 
+/// The screenshot `tell` is placing its text on, shared by its tries at different sizes.
+private var tellShot: (g: Gray, area: CGRect)? = nil
+
 /// The calmest place on screen for a box of `size` points: (rect in screen points, top-left origin; dark background?).
 func emptySpot(for size: CGSize, near anchor: CGPoint?) -> (CGRect, Bool)? {
-    guard let (img, area) = try? captureMainDisplay(), let g = Gray(img, width: 240) else { return nil }
+    if tellShot == nil, let (img, area) = try? captureMainDisplay(), let g = Gray(img, width: 240) { tellShot = (g, area) }
+    guard let (g, area) = tellShot else { return nil }
     let k = area.width / CGFloat(g.w)                    // screen points per pixel
     // Busy = edges: the larger of the horizontal and vertical change around each pixel.
     let cell = 3                                         // pixels per grid cell (~18 pt)
@@ -103,15 +112,17 @@ func tell(_ text: String, seconds: Double?) throws -> String {
     // Near the agent's last action if there was one (the front window otherwise).
     var anchor: CGPoint? = nil
     if let w = (try? targetPid(nil)).flatMap({ windowOf(appElement($0)) }), let f = frameOf(w) { anchor = CGPoint(x: f.midX, y: f.midY) }
+    tellShot = nil
+    defer { tellShot = nil }
     var size = tellSize(text, width: tellMaxWidth)
     var spot = emptySpot(for: size, near: anchor)
     if spot == nil {   // narrower, taller
         size = tellSize(text, width: 300)
         spot = emptySpot(for: size, near: anchor)
     }
+    guard let s = NSScreen.screens.first else { throw Fail("no display to write on") }
     let (rect, dark) = spot ?? ({
         // Nowhere calm: top right under the menu bar, on a dark backing.
-        let s = NSScreen.screens.first!
         let top = s.frame.maxY - s.visibleFrame.maxY
         return (CGRect(x: s.frame.maxX - size.width - 30, y: top + 24, width: size.width, height: size.height), true)
     })()

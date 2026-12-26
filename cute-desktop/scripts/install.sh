@@ -14,7 +14,7 @@ mv -f "$tmp" build/cute-desktop
 mkdir -p "$HOME/.local/bin"
 ln -sf "$PWD/build/cute-desktop" "$HOME/.local/bin/cute-desktop"
 # Stop a running overlay helper so the next drawing starts the new build.
-pkill -9 -f "cute-desktop overlay-daemon" 2>/dev/null || true
+pkill -9 -f '^/.*cute-desktop overlay-daemon$' 2>/dev/null || true
 echo "ok: built $(du -h build/cute-desktop | cut -f1) -> ~/.local/bin/cute-desktop"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "note: add ~/.local/bin to your PATH (or call $PWD/build/cute-desktop)";; esac
 "$PWD/build/cute-desktop" apps >/dev/null 2>&1 || echo "next: give your terminal (or agent app) Accessibility permission: System Settings → Privacy & Security → Accessibility. Screen Recording is needed only for ocr and see."

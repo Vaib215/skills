@@ -13,6 +13,7 @@ private func ocrDebug(_ t: Date, _ what: String) { debug("ocr \(what): \(Int(Dat
 func ocrWindow(_ pid: pid_t) throws -> (id: CGWindowID, frame: CGRect, title: String) {
     let win = windowOf(appElement(pid))
     let axFrame = win.flatMap(frameOf)
+    let wid = windowId(win)
     let title = win.flatMap { str(attr($0, "AXTitle")) } ?? ""
     let list = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
     var best: (id: CGWindowID, frame: CGRect, score: Double)? = nil
@@ -21,11 +22,18 @@ func ocrWindow(_ pid: pid_t) throws -> (id: CGWindowID, frame: CGRect, title: St
               let id = w[kCGWindowNumber as String] as? CGWindowID,
               let bd = w[kCGWindowBounds as String] as? NSDictionary,
               let r = CGRect(dictionaryRepresentation: bd), r.width > 40, r.height > 40 else { continue }
+        if wid > 0, id == wid { return (id, r, title) }   // else (no id from accessibility) the best match by place
+        if ((w[kCGWindowAlpha as String] as? Double) ?? 1) < 0.05 { continue }   // invisible helper windows
         let onScreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        // Windows stacked at the same place (tabs, two maximized windows): the title tells them apart.
+        let name = (w[kCGWindowName as String] as? String) ?? ""
+        let wrongTitle = !name.isEmpty && !title.isEmpty && name != title
+        // An app without windows still owns small hidden ones (Finder: a blank 64x64).
+        if axFrame == nil, !onScreen, r.width < 100 || r.height < 100 { continue }
         // Lower is better: distance from the AX frame, else prefer the biggest on-screen window.
         let score: Double
         if let f = axFrame {
-            score = abs(r.minX - f.minX) + abs(r.minY - f.minY) + abs(r.width - f.width) + abs(r.height - f.height) + (onScreen ? 0 : 5)
+            score = abs(r.minX - f.minX) + abs(r.minY - f.minY) + abs(r.width - f.width) + abs(r.height - f.height) + (onScreen ? 0 : 5) + (wrongTitle ? 3 : 0)
         } else {
             score = (onScreen ? 0 : 1e9) - r.width * r.height
         }
@@ -37,10 +45,15 @@ func ocrWindow(_ pid: pid_t) throws -> (id: CGWindowID, frame: CGRect, title: St
     return (b.id, b.frame, title)
 }
 
+/// Windows already listed by this process: listing them all again costs more than the capture itself.
+private var listedWindows: [CGWindowID: SCWindow] = [:]
+
 /// Screenshot one window (even if covered) with ScreenCaptureKit, at the display's backing scale.
 func captureWindow(_ id: CGWindowID, _ frame: CGRect) throws -> CGImage {
     let perm = "ocr needs Screen Recording permission for this terminal/app (System Settings → Privacy & Security → Screen & System Audio Recording)"
     guard CGPreflightScreenCaptureAccess() else { throw Fail(perm) }
+    // Only while it hasn't moved or changed size: the listing holds the window's old frame and scale.
+    if let w = listedWindows[id], w.frame == frame, let img = try? shoot(w, frame, perm) { return img }
     let t = Date()
     let sem = DispatchSemaphore(value: 0)
     let content = Box<SCShareableContent>()
@@ -52,7 +65,14 @@ func captureWindow(_ id: CGWindowID, _ frame: CGRect) throws -> CGImage {
     guard let c = content.value else { throw Fail("could not list windows (\(err.value?.localizedDescription ?? "?")); \(perm)") }
     guard let scw = c.windows.first(where: { $0.windowID == id }) else { throw Fail("window is not capturable (minimized or hidden?)") }
     ocrDebug(t, "list windows")
+    listedWindows[id] = scw
+    return try shoot(scw, frame, perm)
+}
 
+private func shoot(_ scw: SCWindow, _ frame: CGRect, _ perm: String) throws -> CGImage {
+    let t = Date()
+    let sem = DispatchSemaphore(value: 0)
+    let err = Box<Error>()
     let filter = SCContentFilter(desktopIndependentWindow: scw)
     let scale = CGFloat(SCShareableContent.info(for: filter).pointPixelScale)
     let cfg = SCStreamConfiguration()
@@ -97,7 +117,15 @@ private let ocrDir = FileManager.default.homeDirectoryForCurrentUser.appendingPa
 private let warmMark = ocrDir.appendingPathComponent("ocr-warm")
 private let warmLock = ocrDir.appendingPathComponent("ocr-warm.lock").path
 
-private func isWarm() -> Bool { (try? String(contentsOf: warmMark, encoding: .utf8)) == buildStamp }
+/// The builds that are warm, one per line: another copy (Cute Touch ships one) must not undo ours.
+private func warmBuilds() -> [String] {
+    ((try? String(contentsOf: warmMark, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+}
+private func isWarm() -> Bool { warmBuilds().contains(buildStamp) }
+private func setWarm(_ warm: Bool) {
+    let rest = warmBuilds().filter { $0 != buildStamp }.suffix(4)
+    try? (rest + (warm ? [buildStamp] : [])).joined(separator: "\n").write(to: warmMark, atomically: true, encoding: .utf8)
+}
 
 /// Lock held by the warmer for its whole run; returns the fd, or nil when another warmer has it.
 private func takeWarmLock() -> Int32? {
@@ -121,7 +149,7 @@ private func startWarmer() {
     var defaults = sigset_t()
     sigemptyset(&defaults); sigaddset(&defaults, SIGTERM); sigaddset(&defaults, SIGINT)
     posix_spawnattr_setsigdefault(&attr, &defaults)
-    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF))
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT))   // don't inherit our lock files
     var fa: posix_spawn_file_actions_t? = nil
     posix_spawn_file_actions_init(&fa)
     for f: Int32 in [0, 1, 2] { posix_spawn_file_actions_addopen(&fa, f, "/dev/null", f == 0 ? O_RDONLY : O_WRONLY, 0) }
@@ -156,42 +184,67 @@ private func warmUp() -> String {
         let t = Date()
         guard (try? runVision(img, accurate: true)) != nil else { return "" }
         if Date().timeIntervalSince(t) < 2 {
-            try? buildStamp.write(to: warmMark, atomically: true, encoding: .utf8)
+            setWarm(true)
             return ""
         }
     }
     return ""
 }
 
+// Being stopped mid-read ends in exit(), which skips `defer`: don't leave a picture of the user's
+// window or a running child behind.
+private var ocrTemp: String? = nil
+private var ocrChild: pid_t = 0
+private let ocrCleanup: Void = {
+    atexit {
+        if ocrChild > 0 { kill(ocrChild, SIGKILL) }
+        if let p = ocrTemp { unlink(p) }
+    }
+}()
+
 /// When accurate hangs mid-run, Vision in this process stays blocked behind it, so a fresh
 /// `cute-desktop ocr` with CUTE_DESKTOP_OCR_FAST=1 reads the screenshot instead (and saves the state).
 /// It gets the image as a file: a second capture from a child process tends to time out.
 private func ocrInChild(_ pid: pid_t, _ image: CGImage, _ win: (id: CGWindowID, frame: CGRect, title: String)) throws -> String {
-    guard let app = NSRunningApplication(processIdentifier: pid) else { throw Fail("app is gone") }
     let png = FileManager.default.temporaryDirectory.appendingPathComponent("cute-desktop-ocr-\(getpid()).png")
-    defer { try? FileManager.default.removeItem(at: png) }
+    _ = ocrCleanup
+    ocrTemp = png.path
+    defer { try? FileManager.default.removeItem(at: png); ocrTemp = nil }
     guard let d = CGImageDestinationCreateWithURL(png as CFURL, "public.png" as CFString, 1, nil) else { throw Fail("ocr failed") }
     CGImageDestinationAddImage(d, image, nil)
     guard CGImageDestinationFinalize(d) else { throw Fail("ocr failed") }
     let p = Process()
     p.executableURL = selfURL
-    p.arguments = ["ocr", "--app", app.bundleIdentifier ?? appName(app)]
+    p.arguments = ["ocr"] + (budget > 150 ? ["--all"] : [])
     var env = ProcessInfo.processInfo.environment
     env["CUTE_DESKTOP_OCR_FAST"] = "1"
+    env["CUTE_DESKTOP_OCR_PID"] = "\(pid)"   // not a name: that can find another copy of the app
     env["CUTE_DESKTOP_OCR_IMAGE"] = png.path
-    env["CUTE_DESKTOP_OCR_WIN"] = [win.frame.minX, win.frame.minY, win.frame.width, win.frame.height].map { "\($0)" }.joined(separator: ",")
+    env["CUTE_DESKTOP_OCR_WIN"] = [win.frame.minX, win.frame.minY, win.frame.width, win.frame.height, CGFloat(win.id)].map { "\($0)" }.joined(separator: ",")
     env["CUTE_DESKTOP_OCR_TITLE"] = win.title
     p.environment = env
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
     try p.run()
+    let child = p.processIdentifier
+    ocrChild = child
+    // Vision can hang in the child too: never wait for it forever.
+    let watchdog = DispatchWorkItem { kill(child, SIGKILL) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: watchdog)
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
+    watchdog.cancel()
+    ocrChild = 0
     let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
-    if p.terminationStatus != 0 { throw Fail(text.hasPrefix("error: ") ? String(text.dropFirst(7)) : "ocr failed") }
+    if p.terminationStatus != 0 {
+        for prefix in ["not sent: ", "unsure: ", "error: "] where text.hasPrefix(prefix) { throw Fail(String(text.dropFirst(prefix.count))) }
+        throw Fail("ocr failed")
+    }
     return text
 }
+
+private var readFast = false   // which model the last read used: the two spell some lines differently
 
 /// Text boxes, or nil when accurate hung (the caller then reads the window in a child process).
 private func recognize(_ image: CGImage, size: CGSize) throws -> [TextBox]? {
@@ -207,17 +260,18 @@ private func recognize(_ image: CGImage, size: CGSize) throws -> [TextBox]? {
             DispatchQueue.global(qos: .userInitiated).async { box.value = Result { try runVision(image, accurate: true) }; sem.signal() }
             let wait = (Double(env["CUTE_DESKTOP_OCR_WAIT_MS"] ?? "") ?? 3000) / 1000
             guard sem.wait(timeout: .now() + wait) == .success, let r = box.value else {
-                try? FileManager.default.removeItem(at: warmMark)
+                setWarm(false)
                 startWarmer()
                 ocrDebug(t, "vision accurate timed out")
                 return nil
             }
-            obs = try r.get(); how = "accurate"
+            if let found = try? r.get() { obs = found; how = "accurate" }   // else fall back to fast
         } else {
             startWarmer()
             how = "fast (accurate model warming)"
         }
     }
+    readFast = obs == nil
     if obs == nil { obs = try runVision(image, accurate: false) }
     ocrDebug(t, "vision \(how)")
     return (obs ?? []).compactMap { o in
@@ -333,6 +387,7 @@ private func readingOrder(_ bs: [TextBox], depth: Int = 0) -> [TextBox] {
 
 func ocrLook(pid: pid_t) throws -> String {
     if ProcessInfo.processInfo.environment["CUTE_DESKTOP_OCR_WARM"] == "1" { return warmUp() }
+    let pid = ProcessInfo.processInfo.environment["CUTE_DESKTOP_OCR_PID"].flatMap { pid_t($0) } ?? pid   // set by ocrInChild
     let t = Date()
     var name = NSRunningApplication(processIdentifier: pid).map(appName) ?? "?"
     let win: (id: CGWindowID, frame: CGRect, title: String)
@@ -343,8 +398,8 @@ func ocrLook(pid: pid_t) throws -> String {
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw Fail("can't read \(path)") }
         image = img
         let v = (env["CUTE_DESKTOP_OCR_WIN"] ?? "").split(separator: ",").compactMap { Double($0) }
-        if v.count == 4 {
-            win = (0, CGRect(x: v[0], y: v[1], width: v[2], height: v[3]), env["CUTE_DESKTOP_OCR_TITLE"] ?? "")
+        if v.count >= 4 {
+            win = (v.count > 4 ? CGWindowID(v[4]) : 0, CGRect(x: v[0], y: v[1], width: v[2], height: v[3]), env["CUTE_DESKTOP_OCR_TITLE"] ?? "")
         } else {
             name = (path as NSString).lastPathComponent
             win = (0, CGRect(x: 0, y: 0, width: img.width / 2, height: img.height / 2), name)
@@ -352,8 +407,10 @@ func ocrLook(pid: pid_t) throws -> String {
     } else {
         do { win = try ocrWindow(pid) } catch {
             var st = loadState()
-            st.pid = pid; st.app = name; st.window = ""; st.refs = [:]; st.next = 1; saveState(st)
-            return "app \(quote(name)) has no open window"
+            st.pid = pid; st.app = name; st.window = ""; st.wid = 0; st.pinned = false; st.refs = [:]; st.next = 1
+            st.screen = "app \(quote(name)) has no open window"
+            saveState(st)
+            return st.screen
         }
         ocrDebug(t, "find window")
         image = try captureWindow(win.id, win.frame)
@@ -366,9 +423,10 @@ func ocrLook(pid: pid_t) throws -> String {
     let items = readingOrder(mergeLines(boxes))
     var st = loadState()
     st.pid = pid; st.app = name; st.window = win.title
+    st.wid = win.id; st.pinned = pinnedWid != nil && pinnedWid == win.id   // as look does: later commands stay on this window
     st.refs = [:]; st.next = 1
-    // Remember where the window was, so a click can follow it if it moves.
-    st.refs["ocrwin"] = Ref(p: [], r: "OCRWindow", l: win.title, pid: pid, root: "ocrwin",
+    // Remember which window it was and where, so a click can follow it if it moves (and which model read it).
+    st.refs["ocrwin"] = Ref(p: [Int(win.id), readFast ? 1 : 0], r: "OCRWindow", l: win.title, pid: pid, root: "ocrwin",
                             f: [win.frame.minX, win.frame.minY, win.frame.width, win.frame.height])
     var out = ["app \(quote(name)) (ocr)"]
     if items.isEmpty { out.append("(no text found)") }
@@ -395,26 +453,125 @@ private func showActAt(_ kind: String, _ f: [Double]) {
     usleep(UInt32((Double(env["CUTE_DESKTOP_SHOW_MS"] ?? "") ?? 320) * 1000))
 }
 
-func ocrClick(_ id: Int, _ ref: Ref) throws -> String {
-    let st = loadState()
-    guard var f = ref.f, f.count == 4 else { throw Fail("element \(id) has no position; run ocr") }
-    let pid = ref.pid ?? st.pid
-    guard NSRunningApplication(processIdentifier: pid) != nil else { throw Fail("app is gone; run ocr") }
-    // If the window moved since the ocr, move the point with it.
-    if let old = st.refs["ocrwin"]?.f, old.count == 4, let now = try? ocrWindow(pid).frame {
+/// Where an ocr item is now: its window may have moved since the ocr.
+func ocrFrame(_ ref: Ref, _ st: State) throws -> [Double] {
+    guard var f = ref.f, f.count == 4 else { throw Fail("that text has no position; run ocr") }
+    guard let win = st.refs["ocrwin"], let old = win.f, old.count == 4 else { return f }
+    var now: CGRect? = nil
+    if let id = win.p.first, id > 0 {
+        // The very window that was read, not whichever of the app's windows has the focus by now.
+        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id)) as? [[String: Any]])?.first
+        now = (info?[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+        if now == nil { throw Fail("the window that text was in is closed; run ocr again") }
+    } else {
+        now = (try? ocrWindow(ref.pid ?? st.pid))?.frame
+    }
+    if let now {
         if abs(now.width - old[2]) > 2 || abs(now.height - old[3]) > 2 { throw Fail("the window changed size; run ocr again") }
         f[0] += now.minX - old[0]; f[1] += now.minY - old[1]
     }
-    let pt = CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2)
-    showActAt("click", f)
-    try withFocus(pid, "this click") { mouseClick(pt) }
-    usleep(400_000)
-    return "clicked \(id) \(quote(clip(ref.l, 60)))\n" + (try ocrLook(pid: pid))
+    return f
+}
+
+/// Of the app's own windows, is `id` the one on top at this point?
+private func windowOnTop(_ id: CGWindowID, _ pt: CGPoint, pid: pid_t) -> Bool {
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    for w in list {   // front to back
+        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, (w[kCGWindowLayer as String] as? Int) == 0,
+              ((w[kCGWindowAlpha as String] as? Double) ?? 1) >= 0.05,
+              let bd = w[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: bd), r.contains(pt) else { continue }
+        return (w[kCGWindowNumber as String] as? CGWindowID) == id
+    }
+    return false
+}
+
+func ocrClick(_ id: Int, _ ref: Ref) throws -> String {
+    let st = loadState()
+    let pid = ref.pid ?? st.pid
+    guard NSRunningApplication(processIdentifier: pid) != nil else { throw Fail("app is gone; run ocr") }
+    _ = try ocrFrame(ref, st)   // fail before switching apps when the window is gone
+    func spot() throws -> (CGPoint, [Double]) {
+        let f = try ocrFrame(ref, st)
+        return (CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2), f)
+    }
+    let win = UInt32(st.refs["ocrwin"]?.p.first ?? 0)
+    if !forceMouse {
+        // Straight into the window: it can be covered, and the pointer stays put.
+        showActAt("click", try spot().1)
+        try directClick(try spot().0, pid: pid, wid: win)
+    } else {
+        try withFocus(pid, "this click") {
+            // Placed once the app is in front: coming forward can move or switch its windows.
+            let (pt, f) = try spot()
+            if win > 0, !windowOnTop(CGWindowID(win), pt, pid: pid) { throw Fail("another window of the app covers that text now; run ocr again") }
+            showActAt("click", f)
+            try mouseClick(pt, pid: pid)
+        }
+    }
+    return try ocrSettle(pid, before: st.screen, msg: "clicked \(id) \(quote(clip(ref.l, 60)))")
+}
+
+/// The same text? One of the two may have been cut short ("… 40 more lines"): then compare what both have.
+private func sameScreen(_ a: String, _ b: String) -> Bool {
+    if a == b { return true }
+    func parts(_ s: String) -> (lines: [Substring], total: Int) {
+        var l = s.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let last = l.last, last.hasPrefix("… "), let more = last.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) else { return (l, l.count) }
+        l.removeLast()
+        return (l, l.count + more)
+    }
+    let x = parts(a), y = parts(b), n = min(x.lines.count, y.lines.count)
+    return x.total == y.total && x.lines.prefix(n) == y.lines.prefix(n)
+}
+
+/// After a click on ocr text: read the window again and say whether anything changed.
+func ocrSettle(_ pid: pid_t, before: String, msg: String) throws -> String {
+    let saved = loadState()
+    let mode = saved.refs["ocrwin"]?.p.dropFirst().first
+    // Read with the model that read `before`: the other one spells some lines differently, which
+    // would look like a change.
+    let envFast = ProcessInfo.processInfo.environment["CUTE_DESKTOP_OCR_FAST"]
+    if mode == 1 { setenv("CUTE_DESKTOP_OCR_FAST", "1", 1) }
+    func resetEnv() { if let envFast { setenv("CUTE_DESKTOP_OCR_FAST", envFast, 1) } else { unsetenv("CUTE_DESKTOP_OCR_FAST") } }
+    defer {
+        resetEnv()
+        // Inside a chain the later steps use the numbers it was planned from.
+        if quietSettle { var s = saved; s.screen = loadState().screen; saveState(s) }
+    }
+    var text = "", same = true
+    do {
+        usleep(400_000)
+        let start = Date()
+        while true {
+            text = try ocrLook(pid: pid)
+            same = sameScreen(text, before)
+            if !same || Date().timeIntervalSince(start) > 1.5 { break }
+            usleep(250_000)
+        }
+        let after = loadState().refs["ocrwin"]?.p.dropFirst().first
+        if !same, let mode, let after, mode != after {
+            outcome = .unsure
+            return "unsure: \(msg) once; can't tell whether the screen changed. Check before repeating\n" + text
+        }
+        // The better model is ready by now: give its reading (and numbers) from here on.
+        if mode == 1, envFast != "1", !quietSettle, isWarm() { resetEnv(); text = try ocrLook(pid: pid) }
+    } catch {
+        // The click went out: never let this look like it wasn't sent.
+        outcome = .unsure
+        return "unsure: \(msg) once; couldn't read the screen after it (\((error as? Fail)?.msg ?? "\(error)")). Check before repeating"
+    }
+    if same {
+        outcome = .unsure
+        return "unsure: \(msg) once; nothing on screen changed. It may still have worked: check before repeating\n" + text
+    }
+    return "done: \(msg)\n" + text
 }
 
 /// Where `label` really is in the app's window (screen points), nearest to `near`. For apps whose
 /// accessibility frames are wrong (WhatsApp's search results sit over the sidebar): find the text on
 /// a screenshot instead. Text fields are skipped (a search box holding the same words).
+/// Nil when several places match equally well: with wrong frames, "nearest" would be a guess.
 func ocrFind(_ label: String, pid: pid_t, near: CGPoint, avoid: [CGRect] = []) -> CGPoint? {
     guard let (id, frame, _) = try? ocrWindow(pid), let img = try? captureWindow(id, frame),
           let boxes = (try? recognize(img, size: frame.size)) ?? nil else { return nil }
@@ -424,16 +581,38 @@ func ocrFind(_ label: String, pid: pid_t, near: CGPoint, avoid: [CGRect] = []) -
     let want = norm(label)
     guard want.count >= 2 else { return nil }
     let head = String(want.prefix(24))
-    var best: (CGPoint, CGFloat)? = nil
+    var hits: [[CGPoint]] = [[], [], []]   // exact, starts with the label, start of the label
     for b in boxes {
         let t = norm(b.text)
-        guard t.count >= 3, t == want || t.hasPrefix(head) || (want.hasPrefix(t) && t.count >= min(want.count, 4)) else { continue }
+        guard t == want || (t.count >= 3 && (t.hasPrefix(head) || (want.hasPrefix(t) && t.count >= min(want.count, 4)))) else { continue }
         let p = CGPoint(x: frame.minX + b.rect.midX, y: frame.minY + b.rect.midY)
         if avoid.contains(where: { $0.contains(p) }) { continue }
-        // Wrong frames are mostly off sideways, so up/down distance counts more.
-        let d = hypot((p.x - near.x) * 0.3, p.y - near.y)
-        if best == nil || d < best!.1 { best = (p, d) }
+        hits[t == want ? 0 : t.hasPrefix(head) ? 1 : 2].append(p)
     }
-    debug("ocrFind \(label): \(best.map { "\(Int($0.0.x)),\($0.0.y)" } ?? "none")")
-    return best?.0
+    let best = hits.first { !$0.isEmpty } ?? []
+    debug("ocrFind \(label): \(best)")
+    return best.count == 1 ? best[0] : nil
+}
+
+/// A tiny grayscale picture of the app's window, to tell whether scrolling moved anything when the
+/// accessibility text stays the same (web pages keep the whole page in their tree).
+func windowThumb(_ pid: pid_t) -> [UInt8]? {
+    guard let (id, frame, _) = try? ocrWindow(pid), let img = try? captureWindow(id, frame) else { return nil }
+    let w = 96, h = 64
+    var px = [UInt8](repeating: 0, count: w * h)
+    // The context writes into the array, so it may only live as long as the array's pointer.
+    let ok = px.withUnsafeMutableBytes { buf -> Bool in
+        guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return ok ? px : nil
+}
+
+func thumbsDiffer(_ a: [UInt8]?, _ b: [UInt8]?) -> Bool {
+    guard let a, let b, a.count == b.count else { return false }
+    var moved = 0
+    for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 12 { moved += 1 }
+    return moved > a.count / 100   // more than 1% of the picture changed
 }
