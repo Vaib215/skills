@@ -136,7 +136,39 @@ private func takeWarmLock() -> Int32? {
     return fd
 }
 
+// On some Macs the accurate model never loads, and each try costs over a minute of CPU. So a try is noted
+// before it starts (one that crashes or is killed counts too) and only success removes the note. The
+// next one waits 30 min, then 2 h, 8 h, a day; a new build or macOS update doesn't wait.
+private let triesFile = ocrDir.appendingPathComponent("ocr-warm-tries")   // "build macOS tries time" per line
+private let warmKey: String = {
+    var os = [CChar](repeating: 0, count: 64), size = 63
+    sysctlbyname("kern.osversion", &os, &size, nil, 0)
+    return buildStamp + " " + String(cString: os)
+}()
+
+private func warmTries() -> [String] {
+    ((try? String(contentsOf: triesFile, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+}
+/// How many tries this build made on this macOS, and how long until the next may start (0: now).
+private func warmWait() -> (tries: Int, wait: Double) {
+    guard let l = warmTries().last(where: { $0.hasPrefix(warmKey + " ") }) else { return (0, 0) }
+    let f = l.split(separator: " ")
+    guard f.count == 4, let n = Int(f[2]), n > 0, let at = Double(f[3]) else { return (0, 0) }
+    let tries = min(n, 9), ago = Date().timeIntervalSince1970 - at
+    let pause = min(1800 * pow(4, Double(tries - 1)), 86400)
+    return (tries, ago >= 0 && ago < pause ? pause - ago : 0)   // noted in the future: the clock was set back
+}
+/// Only called with the warm lock held. False when it can't be saved and read back.
+private func noteTries(_ n: Int) -> Bool {
+    let rest = warmTries().filter { !$0.hasPrefix(warmKey + " ") }.suffix(4)
+    let line = "\(warmKey) \(n) \(Int(Date().timeIntervalSince1970))"
+    try? (rest + (n > 0 ? [line] : [])).joined(separator: "\n").write(to: triesFile, atomically: true, encoding: .utf8)
+    return warmTries().contains(line) == (n > 0)
+}
+
 private func startWarmer() {
+    let (tries, wait) = warmWait()
+    if wait > 0 { return debug("ocr warmer: tried \(tries) times, next in \(Int(wait / 60)) min") }
     guard let fd = takeWarmLock() else { return }   // already warming
     flock(fd, LOCK_UN); close(fd)
     let exe = selfURL.path
@@ -169,6 +201,10 @@ private func startWarmer() {
 private func warmUp() -> String {
     guard let fd = takeWarmLock() else { return "" }
     defer { flock(fd, LOCK_UN); close(fd) }
+    // Look again under the lock: another warmer may have just finished. With nowhere to save the note,
+    // success couldn't be saved either, so there's no point in trying.
+    let (tries, wait) = warmWait()
+    guard !isWarm(), wait == 0, noteTries(tries + 1) else { return "" }
     let w = 2400, h = 1400
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return "" }
@@ -185,6 +221,7 @@ private func warmUp() -> String {
         guard (try? runVision(img, accurate: true)) != nil else { return "" }
         if Date().timeIntervalSince(t) < 2 {
             setWarm(true)
+            if isWarm() { _ = noteTries(0) }
             return ""
         }
     }
@@ -268,7 +305,7 @@ private func recognize(_ image: CGImage, size: CGSize) throws -> [TextBox]? {
             if let found = try? r.get() { obs = found; how = "accurate" }   // else fall back to fast
         } else {
             startWarmer()
-            how = "fast (accurate model warming)"
+            how = "fast (accurate model not ready)"
         }
     }
     readFast = obs == nil
