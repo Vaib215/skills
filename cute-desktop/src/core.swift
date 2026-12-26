@@ -87,7 +87,8 @@ func clip(_ s: String, _ n: Int) -> String {
 
 func quote(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "'") + "\"" }
 
-func children(_ el: AXUIElement, role: String, kids: AnyObject?) -> [AXUIElement] {
+/// `kids` is only asked for when needed: as AXChildren, a table hands over every row it has.
+func children(_ el: AXUIElement, role: String, kids: @autoclosure () -> AnyObject?) -> [AXUIElement] {
     if role == "AXTable" || role == "AXOutline" || role == "AXList" {
         // Column headers (to sort, and to know what each value is) followed by the visible rows.
         let header = axEl(attr(el, "AXHeader")).map { [$0] } ?? []
@@ -98,7 +99,19 @@ func children(_ el: AXUIElement, role: String, kids: AnyObject?) -> [AXUIElement
             return header + all   // off-screen rows get dropped by the reader
         }
     }
-    return (kids as? [AXUIElement]) ?? []
+    return (kids() as? [AXUIElement]) ?? []
+}
+
+/// Private: one question that brings back an element and everything under it, instead of one question each.
+private typealias CopyHierarchy = @convention(c) (AXUIElement, CFArray, CFDictionary?, UnsafeMutablePointer<CFTypeRef?>) -> AXError
+private let copyHierarchy = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "AXUIElementCopyHierarchy").map { unsafeBitCast($0, to: CopyHierarchy.self) }
+
+/// The position and size of everything under an element, following `list` (AXChildren, or a table's AXRows) down.
+private func framesUnder(_ el: AXUIElement, _ list: String, _ ask: CopyHierarchy) -> (AXError, NSDictionary?) {
+    var out: CFTypeRef?
+    // AXCHAA = the lists to follow, AXCHMAC = the longest one to take whole (100 unless told).
+    let err = ask(el, ["AXPosition", "AXSize"] as CFArray, ["AXCHAA": [list], "AXCHMAC": 1_000_000] as CFDictionary, &out)
+    return (err, err == .success ? out as? NSDictionary : nil)
 }
 
 // MARK: - reading the tree
@@ -117,8 +130,8 @@ final class Node {
     init(_ el: AXUIElement, _ path: [Int]) { self.el = el; self.path = path }
 }
 
-let ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren",
-             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue"]
+let ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue",
+             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue", "AXChildren"]
 
 struct Reader {
     var count = 0
@@ -131,11 +144,90 @@ struct Reader {
 
     init(clip: CGRect? = nil) { clipRect = clip }
 
-    mutating func read(_ el: AXUIElement, _ path: [Int] = [], depth: Int = 0) -> Node? {
+    /// Not on screen, by the one test everything here goes by. No size or no answer: can't tell, so it's read.
+    private func isOff(_ f: CGRect?) -> Bool {
+        guard let f, let c = clipRect else { return false }
+        return f.width > 0 && f.height > 0 && !f.intersects(c)
+    }
+
+    /// Which children of a web page's element show, as WebKit itself sees it. For a page too long to read whole: before,
+    /// only its first 5000 elements were read, whatever was on screen. nil = can't tell.
+    private func showing(_ el: AXUIElement, _ kids: [AXUIElement]) -> [Int]? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, !isChromium(pid), !isElectron(pid) else { return nil }   // not tried there
+        func search(direct: Bool) -> [AXUIElement]? {
+            var v: CFTypeRef?
+            let q: [String: Any] = ["AXSearchKey": "AXAnyTypeSearchKey", "AXDirection": "AXDirectionNext", "AXVisibleOnly": true,
+                                    "AXImmediateDescendantsOnly": direct, "AXResultsLimit": limit]
+            return AXUIElementCopyParameterizedAttributeValue(el, "AXUIElementsForSearchPredicate" as CFString, q as CFDictionary, &v) == .success ? v as? [AXUIElement] : nil
+        }
+        guard let top = search(direct: true), let inside = search(direct: false) else { return nil }
+        let place = Dictionary(zip(kids, kids.indices), uniquingKeysWith: { a, _ in a })
+        var hit = Set(top.compactMap { place[$0] })
+        // Something can show out of a part that has no size of its own: go up from everything that shows.
+        var seen: Set<AXUIElement> = [el]
+        for x in inside {
+            var up: AXUIElement? = x
+            while let e = up, seen.insert(e).inserted {
+                if let i = place[e] { hit.insert(i); break }
+                up = axEl(attr(e, "AXParent"))
+            }
+        }
+        // One under the title bar counts as on screen here: from each that shows, go on until one is off.
+        for i in hit {
+            for d in [-1, 1] {
+                var j = i + d
+                while kids.indices.contains(j), !hit.contains(j), !isOff(frameOf(kids[j])) { hit.insert(j); j += d }
+            }
+        }
+        return hit.isEmpty ? nil : hit.sorted()
+    }
+
+    /// Which of an element's children to read. A long page or list has thousands above and below what shows, and asking
+    /// each where it is takes one question apiece: get all their frames in one. Every child goes through the same test
+    /// as before and keeps its place in the list. All of them, when that can't be done or wouldn't be quicker.
+    private mutating func worthReading(_ el: AXUIElement, _ role: String, _ kids: [AXUIElement]) -> [Int] {
+        let all = Array(kids.indices)
+        guard kids.count > 200, clipRect != nil else { return all }
+        var names: CFArray?
+        if AXUIElementCopyParameterizedAttributeNames(el, &names) == .success, (names as? [String])?.contains("AXUIElementsForSearchPredicate") == true {
+            // Web pages answer one by one about as fast as all at once.
+            return count + kids.count > limit ? showing(el, kids) ?? all : all
+        }
+        guard let ask = copyHierarchy, count + kids.count <= limit else { return all }
+        // Try a few: are most of them off screen, and is what's inside them small enough to come along?
+        let some = (0..<8).map { kids[(2 * $0 + 1) * kids.count / 16] }
+        func time(_ f: () -> Void) -> Double { let t = Date(); f(); return Date().timeIntervalSince(t) }
+        var off = 0, each: [Double] = [], under: [Double] = []
+        for k in some {
+            each.append(time { let v = attrs(k, ATTRS); if let p = axPoint(v[5]), let s = axSize(v[6]), isOff(CGRect(origin: p, size: s)) { off += 1 } })
+            if each.last! > 1 { return all }   // not answering: the reader finds out for itself
+        }
+        guard off >= 4 else { return all }
+        var rows: CFIndex = 0
+        let isTable = role == "AXTable" || role == "AXOutline"
+        let list = isTable && AXUIElementGetAttributeValueCount(el, "AXRows" as CFString, &rows) == .success && rows > 0 ? "AXRows" : "AXChildren"
+        for k in some { under.append(time { _ = framesUnder(k, list, ask) }) }
+        func typical(_ t: [Double]) -> Double { (t.reduce(0, +) - t.max()!) / Double(t.count - 1) }
+        // It must fit well within the 1.5 s an app gets to answer (it takes less than this: here each has its own trip).
+        guard typical(under) < 1.5 * typical(each), typical(under) * Double(kids.count) < 1.5 else { return all }
+        let asked = Date()
+        let (err, found) = framesUnder(el, list, ask)
+        if err == .cannotComplete, Date().timeIntervalSince(asked) > 1 { busy = true; return [] }
+        guard let found else { return all }
+        return all.filter { i in
+            guard let v = found[kids[i]] as? NSDictionary, let p = axPoint((v["AXPosition"] as? NSDictionary)?["value"] as AnyObject?),
+                  let s = axSize((v["AXSize"] as? NSDictionary)?["value"] as AnyObject?) else { return true }
+            return !isOff(CGRect(origin: p, size: s))
+        }
+    }
+
+    mutating func read(_ el: AXUIElement, _ path: [Int] = [], depth: Int = 0, inScroll: Bool = false) -> Node? {
         count += 1
         if count > limit || busy { return nil }
         let asked = Date()
-        let v = attrs(el, ATTRS)
+        // What scrolls may be a table: see children().
+        let v = attrs(el, inScroll ? ATTRS.dropLast() : ATTRS)
         // One unanswered question means the rest would each wait as long.
         if v[0] == nil, Date().timeIntervalSince(asked) > 1 || Date().timeIntervalSince(started) > 10 { busy = true; return nil }
         let n = Node(el, path)
@@ -144,19 +236,20 @@ struct Reader {
         n.title = str(v[2]) ?? ""
         n.desc = str(v[3]) ?? ""
         n.value = str(v[4])
-        if let p = axPoint(v[6]), let s = axSize(v[7]) { n.frame = CGRect(origin: p, size: s) }
-        n.enabled = (v[8] as? Bool) ?? true
-        n.selected = (v[9] as? Bool) ?? false
-        n.placeholder = str(v[10]) ?? ""
+        if let p = axPoint(v[5]), let s = axSize(v[6]) { n.frame = CGRect(origin: p, size: s) }
+        n.enabled = (v[7] as? Bool) ?? true
+        n.selected = (v[8] as? Bool) ?? false
+        n.placeholder = str(v[9]) ?? ""
         if depth == 0, clipRect == nil, let f = n.frame { clipRect = f }
         // Closed menus (Zed keeps ~100 in its window) have no size on screen; open ones do.
         if depth > 0, n.role == "AXMenu", (n.frame?.width ?? 0) < 1 || (n.frame?.height ?? 0) < 1 { return nil }
-        if depth > 0, let c = clipRect, let f = n.frame, f.width > 0, f.height > 0, !f.intersects(c) { return nil }
+        if depth > 0, isOff(n.frame) { return nil }
         for s in [n.role, n.title, n.desc, n.value ?? ""] { hasher.combine(s) }
         hasher.combine(n.enabled); hasher.combine(n.selected)
         if depth < 60 {
-            for (i, c) in children(el, role: n.role, kids: v[5]).enumerated() {
-                if let k = read(c, path + [i], depth: depth + 1) { k.parent = n; n.kids.append(k) }
+            let kids = children(el, role: n.role, kids: inScroll ? attr(el, "AXChildren") : v[10])
+            for i in worthReading(el, n.role, kids) {
+                if let k = read(kids[i], path + [i], depth: depth + 1, inScroll: n.role == "AXScrollArea") { k.parent = n; n.kids.append(k) }
             }
         }
         return n
