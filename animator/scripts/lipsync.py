@@ -196,6 +196,18 @@ def align_word(ph, s, e, env, hop):
     return [(edges[i], edges[i + 1], ph[i]) for i in range(len(ph))]
 
 
+def locate(segs, times):
+    """Which phoneme owns each frame time, in one pass. Phonemes may overlap and be in any order.
+    Returns, per time, the index of the first phoneme sounding and of the last one listed that is over
+    (-1 = none), and per phoneme whether any time lands inside it."""
+    begin, end = (np.searchsorted(times, [sg[k] for sg in segs]) for k in (0, 1))
+    now, past = np.full(len(times), -1), np.full(len(times) + 1, -1)
+    for i in reversed(range(len(segs))):  # backwards, so the first of overlapping phonemes stays on top
+        now[begin[i]:end[i]] = i
+    np.maximum.at(past, end, np.arange(len(segs)))
+    return now, np.maximum.accumulate(past), begin < end
+
+
 # ---------- forced alignment of a known script onto ASR word timings ----------
 def _clean(t):
     return re.sub(r"[^\u0900-\u097Fa-z0-9]", "", t.lower())
@@ -296,17 +308,17 @@ def main():
     fps, n = a.fps, int(np.ceil(dur * a.fps))
     lead = a.lead / fps
     seg_t = np.array([(s0 + s1) / 2 for s0, s1, _ in segs]) if segs else np.array([])
+    times = [f / fps + lead for f in range(n)]
+    now, past, seen = locate(segs, times)
     frames = []
-    for f in range(n):
-        t = f / fps + lead
+    for f, t in enumerate(times):
         shape = "rest"
-        hit = [sg for sg in segs if sg[0] <= t < sg[1]]
-        if hit:
-            shape = hit[0][2]["v"]
-        else:  # short gap between words: hold the last mouth instead of snapping shut
-            prev = [sg for sg in segs if sg[1] <= t]
-            if prev and t - prev[-1][1] < 0.14:
-                shape = prev[-1][2]["v"] if prev[-1][2]["v"] not in OPEN else "teeth"
+        if now[f] >= 0:
+            shape = segs[now[f]][2]["v"]
+        elif past[f] >= 0:  # short gap between words: hold the last mouth instead of snapping shut
+            _, s1, p = segs[past[f]]
+            if t - s1 < 0.14:
+                shape = p["v"] if p["v"] not in OPEN else "teeth"
         if shape in ("aa", "eh", "o"):
             lv = env[min(len(env) - 1, int(t / hop))]
             if shape == "aa" and lv >= p95:
@@ -318,13 +330,11 @@ def main():
         frames.append(shape)
 
     # critical closures shorter than a frame still get one
-    for s0, s1, p in segs:
-        if p["v"] in CRITICAL:
-            fs = [f for f in range(n) if s0 <= f / fps + lead < s1]
-            if not fs:
-                f = int(round(((s0 + s1) / 2 - lead) * fps))
-                if 0 <= f < n:
-                    frames[f] = p["v"]
+    for (s0, s1, p), ok in zip(segs, seen):
+        if p["v"] in CRITICAL and not ok:
+            f = int(round(((s0 + s1) / 2 - lead) * fps))
+            if 0 <= f < n:
+                frames[f] = p["v"]
 
     # merge 1-frame flickers (keep critical closures)
     for f in range(1, n - 1):
