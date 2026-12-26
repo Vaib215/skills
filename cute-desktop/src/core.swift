@@ -111,6 +111,9 @@ final class Node {
     var enabled = true, selected = false
     var kids: [Node] = []
     weak var parent: Node? = nil
+    /// The naming text inside, worked out once. It lives on the node, so it's gone with the reading it came from.
+    /// Only ask when the whole tree has been read.
+    lazy var inside = Names(in: kids)
     init(_ el: AXUIElement, _ path: [Int]) { self.el = el; self.path = path }
 }
 
@@ -343,24 +346,47 @@ func sameSurroundings(_ n: Node, _ was: String, unique: Bool) -> Bool {
     return !words(was).trimmingCharacters(in: .whitespaces).isEmpty && words(now) == words(was)
 }
 
+/// The texts and headings somewhere inside a box, for `nearbyText`.
+struct Names {
+    var letters = 0            // each child counts for 201 at most
+    var named: [Node] = []     // the children that have any
+    var text = ""              // all of it, when it's 200 letters or less
+
+    init(in kids: [Node]) {
+        for k in kids {
+            let c = Names.of(k).letters
+            if c > 0 { named.append(k); letters += c }
+            if letters > 401 { return }   // more than 200 whichever child is left out
+        }
+        if letters <= 200 { text = joined() }
+    }
+
+    func joined(without skip: Node? = nil) -> String {
+        named.filter { $0 !== skip }.map { Names.of($0).text }.joined(separator: " · ")
+    }
+
+    /// What one element adds to its box's names; 201 letters = more than 200, and then `text` isn't used.
+    static func of(_ n: Node) -> (letters: Int, text: String) {
+        let r = shortRole(n)
+        if r == "text" || r == "heading" {
+            let t = itemLabel(n, r, interactive: false)
+            return (min(t.count, 201), t)
+        }
+        if VALUE_ROLES.contains(r) { return (0, "") }   // what's typed in a field isn't a name
+        return (min(n.inside.letters, 201), n.inside.text)
+    }
+}
+
 /// The words next to an element ("Alice" beside a "Delete" button), to tell same-named ones apart.
 /// Empty when nothing close by names it.
 func nearbyText(_ n: Node) -> String {
     var skip = n, up = n.parent
     for _ in 0..<6 {
         guard let box = up, !["AXWindow", "AXWebArea"].contains(box.role) else { return "" }
-        var parts: [String] = [], total = 0
-        func walk(_ x: Node) {
-            if x === skip || total > 200 { return }
-            let r = shortRole(x)
-            if r == "text" || r == "heading" {
-                let t = itemLabel(x, r, interactive: false)
-                if !t.isEmpty { parts.append(t); total += t.count }
-            } else if !VALUE_ROLES.contains(r) { x.kids.forEach(walk) }   // what's typed in a field isn't a name
-        }
-        box.kids.forEach(walk)
-        if total > 200 { return "" }
-        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        let own = Names.of(skip).letters
+        let letters = box.inside.letters - own
+        if letters > 200 { return "" }
+        if letters > 0 { return own == 0 ? box.inside.text : box.inside.joined(without: skip) }
         skip = box; up = box.parent
     }
     return ""
@@ -494,26 +520,22 @@ func line(_ it: Item, depth: Int) -> String {
 
 func collapse(_ roots: [Item], budget: Int) {
     var total = roots.reduce(0) { $0 + $1.size }
-    while total > budget {
-        var best: Item? = nil
-        var bestSize = 1
-        func scan(_ it: Item, _ depth: Int) {
-            if it.collapsed > 0 { return }
-            let sz = it.size
-            if depth > 0 || roots.count > 1, !it.kids.isEmpty, sz > bestSize { best = it; bestSize = sz }
-            for k in it.kids { scan(k, depth + 1) }
-        }
-        for r in roots { scan(r, 0) }
-        guard let b = best else { break }
-        // collapse the biggest subtree's deepest big child first so the outline keeps its structure
-        var target = b
-        while let big = target.kids.filter({ !$0.kids.isEmpty && $0.collapsed == 0 }).max(by: { $0.size < $1.size }),
-              total - (big.size - 1) <= budget - 0, big.size > 1 {
+    if total <= budget { return }
+    // Fold the biggest first (the first on screen when equal). A part is always smaller than the one it's in,
+    // so only the outermost ones are ever the biggest, and folding one leaves the others as they were.
+    let parts = (roots.count > 1 ? roots : roots.flatMap { $0.kids }).filter { !$0.kids.isEmpty }
+    let bySize = parts.enumerated().map { (at: $0.offset, size: $0.element.size, item: $0.element) }
+        .sorted { $0.size != $1.size ? $0.size > $1.size : $0.at < $1.at }
+    for part in bySize {
+        if total <= budget { return }
+        // When folding less is enough, fold its deepest big child instead so the outline keeps its structure.
+        var target = part.item
+        while let big = target.kids.filter({ !$0.kids.isEmpty }).max(by: { $0.size < $1.size }),
+              total - (big.size - 1) <= budget {
             target = big
         }
-        let before = target.size
-        target.collapsed = target.kids.reduce(0) { $0 + $1.size }
-        total -= before - 1
+        target.collapsed = target.size - 1
+        total -= target.collapsed
     }
 }
 
