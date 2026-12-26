@@ -529,16 +529,24 @@ func appName(_ a: NSRunningApplication) -> String {
 
 let cleanName = appName
 
+/// "Find My" is FindMy.app: names are compared without spaces, dots or case.
+func plainName(_ n: String) -> String {
+    String(n.lowercased().unicodeScalars.filter { !CharacterSet.whitespaces.contains($0) && $0 != "." && $0 != "-" && $0.properties.generalCategory != .format })
+}
+
 func findRunning(_ name: String, exact: Bool = false) -> NSRunningApplication? {
-    let q = name.lowercased()
-    guard !q.isEmpty else { return nil }
+    let q = name.lowercased(), p = plainName(name)
+    guard !p.isEmpty else { return nil }
+    func same(_ a: NSRunningApplication) -> Bool {
+        a.bundleIdentifier?.lowercased() == q || plainName(appName(a)) == p
+            || a.bundleURL.map { plainName($0.deletingPathExtension().lastPathComponent) == p } == true
+    }
     let apps = regularApps()
-    let all = NSWorkspace.shared.runningApplications
-    return apps.first { appName($0).lowercased() == q || $0.bundleIdentifier?.lowercased() == q }
-        ?? { let hits = exact ? [] : apps.filter { appName($0).lowercased().hasPrefix(q) }; return hits.count == 1 ? hits[0] : nil }()
+    return apps.first(where: same)
+        ?? { let hits = exact ? [] : apps.filter { plainName(appName($0)).hasPrefix(p) }; return hits.count == 1 ? hits[0] : nil }()
         // Background/agent apps (Control Center, menu bar apps) — but only real .app bundles: helpers like
         // ShortcutsViewService.xpc share their app's display name and can't be "opened".
-        ?? all.first { ($0.bundleURL?.pathExtension == "app") && (appName($0).lowercased() == q || $0.bundleIdentifier?.lowercased() == q) }
+        ?? NSWorkspace.shared.runningApplications.first { ($0.bundleURL?.pathExtension == "app") && same($0) }
 }
 
 private var appCache: [pid_t: AXUIElement] = [:]

@@ -158,6 +158,10 @@ func runCommand(_ cmd: String, _ rest: [String]) throws -> String {
         return try find(rest.count == 1 ? text : rest.joined(separator: " "), pid: try targetPid(appArg))
     case "wait":
         guard let text = rest.first else { throw Fail("usage: wait \"text\" [seconds]") }
+        if rest.count == 1, !goneArg, let pause = Double(text), pause >= 0, pause <= 600 {   // wait 3: just that long
+            usleep(UInt32(pause * 1_000_000))
+            return quietSettle ? "waited \(text) s" : try look(pid: try targetPid(appArg))
+        }
         let secs = try forSeconds ?? (rest.count > 1 ? { guard let s = Double(rest[1]), s >= 0, s.isFinite else { throw Fail("wait \"text\" [seconds]: put the text in quotes") }; return s }() : 30)
         return try waitFor(text, min(secs, 3600), gone: goneArg, pid: try targetPid(appArg, input: true))
     case "open":

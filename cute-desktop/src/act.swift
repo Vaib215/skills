@@ -1229,6 +1229,12 @@ private func selectAll(_ el: AXUIElement, _ pid: pid_t, _ text: String) throws {
 }
 
 /// type [n] "text" [press <keys>]: put the text in once, check that it's there, then press the keys.
+/// In a terminal the "field" is the whole scrollback: text can only go in at the prompt.
+func isTerminal(_ pid: pid_t) -> Bool {
+    let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() ?? ""
+    return ["com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm"].contains { id.hasPrefix($0) }
+}
+
 func type(_ id: Int?, _ text: String, then keys: [String] = []) throws -> String {
     for k in keys { _ = try parseKey(k) }
     if let id, let r = loadState().refs[String(id)], r.root == "ocr" {
@@ -1260,6 +1266,7 @@ func type(_ id: Int?, _ text: String, then keys: [String] = []) throws -> String
             if TEXT_ROLES.contains(shortRole(n)) { field = f }
         }
     }
+    let replaces = id != nil && !isTerminal(pid)
     let secret = field.map { str(attr($0, "AXSubrole")) == "AXSecureTextField" } ?? false
     let shown = secret ? "••••" : clip(text, 60)
     let before = try showAndRead("type", id == nil ? nil : field, pid, shown)
@@ -1279,9 +1286,9 @@ func type(_ id: Int?, _ text: String, then keys: [String] = []) throws -> String
             try checkKeyWindow(pid)
         }
         was = field.flatMap(fieldText)
-        if id != nil, let el = field, let w = was, !w.isEmpty { try selectAll(el, pid, w) }
+        if replaces, let el = field, let w = was, !w.isEmpty { try selectAll(el, pid, w) }
         if text.isEmpty {
-            if id != nil, !(was ?? "").isEmpty { try sendKey("delete", pid: pid) }
+            if replaces, !(was ?? "").isEmpty { try sendKey("delete", pid: pid) }
         } else {
             let long = text.utf16.count > 200 || text.contains(where: \.isNewline)   // typed line breaks can send a message half-written
             if field == nil, !long {
@@ -1317,7 +1324,7 @@ func type(_ id: Int?, _ text: String, then keys: [String] = []) throws -> String
         let deadline = Date().addingTimeInterval(1.5 + Double(text.count) / 400)
         var last = fieldText(el), lastMove = Date(), good = 0
         while true {
-            result = landed(fieldText(el), was: was, text: text, replacing: id != nil, secret: secret)
+            result = landed(fieldText(el), was: was, text: text, replacing: replaces, secret: secret)
             if case .yes = result { good += 1; if good >= 2 { break } } else { good = 0 }
             if case .unreadable = result { break }
             let now = fieldText(el)
@@ -1451,14 +1458,16 @@ func findAppURL(_ name: String, prefix: Bool = true) -> URL? {
     let fm = FileManager.default
     let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities",
                 fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-    let q = name.lowercased()
+    let q = plainName(name)
+    guard !q.isEmpty else { return nil }
     var starts: [URL] = []
     for d in dirs {
         for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
-            let base = String(f.dropLast(4)).lowercased()
             let url = URL(fileURLWithPath: d).appendingPathComponent(f)
-            if base == q { return url }
-            if base.hasPrefix(q) { starts.append(url) }
+            // The file's name, and the one people see (translated, or spaced differently).
+            let names = [plainName(String(f.dropLast(4))), plainName(fm.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""))]
+            if names.contains(q) { return url }
+            if names.contains(where: { $0.hasPrefix(q) }) { starts.append(url) }
         }
     }
     return prefix && starts.count == 1 ? starts[0] : nil
@@ -1653,7 +1662,10 @@ func apps() -> String {
 }
 
 func quit(_ name: String) throws -> String {
-    guard let a = findRunning(name, exact: true) else { throw Fail("no running app is called exactly \(quote(name))") }
+    guard let a = findRunning(name, exact: true) else {
+        if findAppURL(name, prefix: false) != nil { return "done: \(name) isn't running" }   // already how they want it
+        throw Fail("no running app is called exactly \(quote(name))")
+    }
     let pid = a.processIdentifier
     sent = true
     a.terminate()
