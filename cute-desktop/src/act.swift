@@ -163,6 +163,7 @@ func look(pid: pid_t, rootId: Int? = nil) throws -> String {
     guard ref.root == nil else { throw Fail("\(rootId) can't be expanded") }
     var reader = Reader(clip: windowOf(appElement(owner), title: st.window).flatMap(frameOf))
     guard let node = reader.read(el, ref.p) else { throw Fail("element \(rootId) is gone", stale: true) }
+    if reader.busy { throw Fail("could not read all of it (the app may be busy)") }
     try checkStillThere(el, owner)
     keepRowFields = true
     let items = build(node)
@@ -1471,6 +1472,7 @@ func read(_ id: Int) throws -> String {
     let (el, _, pid) = try resolve(id)
     var reader = Reader()
     guard let n = reader.read(el) else { throw Fail("can't read \(id)") }
+    if reader.busy { throw Fail("could not read all of it (the app may be busy)") }
     try checkStillThere(el, pid)
     let r = shortRole(n)
     if r == "password" { throw Fail("\(id) is a password field; it can't be read") }

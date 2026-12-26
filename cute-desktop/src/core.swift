@@ -685,6 +685,7 @@ func saveState(_ s: State) {
         // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
         try JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
         chmod(stateURL.path, 0o600)
+        saveProblem = nil
     } catch {
         // The old file's numbers belong to another screen, and the next click would trust them: no numbers is safer.
         let cleared = unlink(stateURL.path) == 0 || errno == ENOENT || truncate(stateURL.path, 0) == 0
