@@ -293,6 +293,7 @@ func finish(_ text: String, ok: Bool = true) -> Never {
         let st = loadState()
         if let i = head.firstIndex(where: { $0.hasPrefix("app \"") }) { o["screen"] = head[i...].joined(separator: "\n"); head = Array(head[..<i]) }
         o["message"] = head.joined(separator: "\n")
+        if let saveProblem { o["warning"] = saveProblem }
         if lastSnap != nil {
             o["app"] = st.app; o["pid"] = Int(st.pid)
             o["window"] = ["id": Int(st.wid ?? 0), "title": st.window]
@@ -308,6 +309,7 @@ func finish(_ text: String, ok: Bool = true) -> Never {
         if let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes]) { print(String(decoding: d, as: UTF8.self)) }
     } else {
         print(text)
+        if let saveProblem { print("(\(saveProblem))") }
     }
     if showTime { FileHandle.standardError.write("\(Int(Date().timeIntervalSince(t0) * 1000)) ms\n".data(using: .utf8)!) }
     exit(code)
@@ -323,7 +325,10 @@ func verdict(_ e: Error, action: Bool) -> String {
 
 /// The numbers are out of date: hand over the new ones right away instead of asking for another look.
 func freshScreen(_ e: Error) -> String {
-    guard (e as? Fail)?.stale == true, let pid = try? targetPid(appArg), let s = try? look(pid: pid) else { return "" }
+    guard (e as? Fail)?.stale == true else { return "" }
+    // No app on record: the one in front is the user's own business, not a fresh copy of what was asked for.
+    if strictBackground, appArg == nil, loadState().pid <= 0 { return "; run look --app <name> first" }
+    guard let pid = try? targetPid(appArg), let s = try? look(pid: pid) else { return "" }
     return "\nThe screen now (use these numbers):\n" + s
 }
 

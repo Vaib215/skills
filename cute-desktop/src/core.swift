@@ -509,11 +509,21 @@ func loadState() -> State {
     return s
 }
 
+/// Why the numbers just printed can't be used, if they couldn't be saved.
+var saveProblem: String? = nil
+
 func saveState(_ s: State) {
     try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
-    try? JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
-    chmod(stateURL.path, 0o600)
+    do {
+        // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
+        try JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
+        chmod(stateURL.path, 0o600)
+    } catch {
+        // The old file's numbers belong to another screen, and the next click would trust them: no numbers is safer.
+        let cleared = unlink(stateURL.path) == 0 || errno == ENOENT || truncate(stateURL.path, 0) == 0
+        saveProblem = "the element numbers couldn't be saved (\(error.localizedDescription)), so they won't work in the next command"
+            + (cleared ? "" : "; older ones are still in \(stateURL.path): delete that file before using any number")
+    }
 }
 
 // MARK: - apps and windows
@@ -584,6 +594,19 @@ func windowsOf(_ app: AXUIElement) throws -> [AXUIElement] {
     // The list leaves out windows on other Spaces (someone working full screen); the app still names its front one.
     for w in [axEl(attr(app, "AXFocusedWindow")), axEl(attr(app, "AXMainWindow"))].compactMap({ $0 }) where !wins.contains(where: { CFEqual($0, w) }) { wins.append(w) }
     return wins
+}
+
+/// A window that closes, or an app that quits, while it's being read answers "nothing here" for the rest
+/// of it, which looks just like a smaller window. Ask `el` once more after reading it.
+func checkStillThere(_ el: AXUIElement, _ pid: pid_t) throws {
+    if kill(pid, 0) != 0 { throw Fail("the app quit while it was being read") }
+    let asked = Date()
+    var v: CFTypeRef?
+    let e = AXUIElementCopyAttributeValue(el, "AXRole" as CFString, &v)
+    // A busy app only fails after a wait, and what was read before that is whole.
+    if e == .invalidUIElement || e == .cannotComplete && Date().timeIntervalSince(asked) < 1 {
+        throw Fail("it closed, or the app quit, while it was being read", stale: true)
+    }
 }
 
 /// The window chosen with --window (now or in an earlier call).

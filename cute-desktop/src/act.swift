@@ -95,6 +95,7 @@ func snapshot(_ pid: pid_t, window: AXUIElement? = nil, patient: Bool = false) t
             if let t = r.read(win), !r.busy { tree = t; reader = r }
         }
     }
+    try checkStillThere(win, pid)
     s.wid = windowId(win)
     s.title = tree.title
     s.hash = reader.hasher.finalize()
@@ -162,6 +163,7 @@ func look(pid: pid_t, rootId: Int? = nil) throws -> String {
     guard ref.root == nil else { throw Fail("\(rootId) can't be expanded") }
     var reader = Reader(clip: windowOf(appElement(owner), title: st.window).flatMap(frameOf))
     guard let node = reader.read(el, ref.p) else { throw Fail("element \(rootId) is gone", stale: true) }
+    try checkStillThere(el, owner)
     keepRowFields = true
     let items = build(node)
     keepRowFields = false
@@ -1432,9 +1434,10 @@ func scroll(_ id: Int?, _ dir: String, _ amount: Int) throws -> String {
 
 func read(_ id: Int) throws -> String {
     if let ref = loadState().refs[String(id)], ref.root == "ocr" { return ref.l }
-    let (el, _, _) = try resolve(id)
+    let (el, _, pid) = try resolve(id)
     var reader = Reader()
     guard let n = reader.read(el) else { throw Fail("can't read \(id)") }
+    try checkStillThere(el, pid)
     let r = shortRole(n)
     if r == "password" { throw Fail("\(id) is a password field; it can't be read") }
     var parts = [rawLabel(n, r)]
