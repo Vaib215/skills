@@ -1156,8 +1156,42 @@ func fieldText(_ el: AXUIElement) -> String? {
     return parts.isEmpty ? v : parts.joined()
 }
 
+/// `plain` in one pass over the text. nil = a quote or dash carries an accent or invisible mark, which the slow way leaves alone.
+private func plainFast(_ s: String) -> String? {
+    var s = s
+    return s.withUTF8 { b in
+        var out: [UInt8] = [], i = 0, marked = false   // marked = the letter before was one of the replaced ones
+        out.reserveCapacity(b.count)
+        while i < b.count {
+            let x = b[i]
+            if x < 128 {
+                if x != 32, x < 9 || x > 13 { out.append(x) }
+                marked = false; i += 1
+                continue
+            }
+            let bytes = b[i..<(i + (x >= 0xF0 ? 4 : x >= 0xE0 ? 3 : 2))], c = String(decoding: bytes, as: UTF8.self).unicodeScalars.first!
+            i = bytes.endIndex
+            let kind = c.properties.generalCategory
+            if marked, kind == .format || "-\(c)".count == 1 { return nil }
+            marked = true
+            switch c {
+            case "“", "”": out.append(34)
+            case "‘", "’": out.append(39)
+            case "—": out += [45, 45]
+            case "–": out.append(45)
+            case "…": out += [46, 46, 46]
+            default:
+                marked = false
+                if !CharacterSet.whitespacesAndNewlines.contains(c), kind != .format, c != "\u{FFFC}" { out += bytes }
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}
+
 /// Same words, whatever the app did to spaces, line breaks and typographic quotes.
 private func plain(_ s: String) -> String {
+    if let fast = plainFast(s) { return fast }
     var t = s
     for (a, b) in ["“": "\"", "”": "\"", "‘": "'", "’": "'", "—": "--", "–": "-", "…": "..."] { t = t.replacingOccurrences(of: a, with: b) }
     return String(String.UnicodeScalarView(t.unicodeScalars.filter {

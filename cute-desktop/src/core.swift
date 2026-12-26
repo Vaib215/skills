@@ -70,9 +70,19 @@ func axSize(_ v: AnyObject?) -> CGSize? {
     return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
 }
 
+/// Past this many UTF-16 units, only the start of a text is worked on when only its start is shown.
+let LONG = 4096
+
 func clip(_ s: String, _ n: Int) -> String {
-    let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-    return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
+    func cut(_ s: String) -> String {
+        let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
+    }
+    if s.utf16.count > LONG {   // a whole document: its start is enough, unless that's nearly all blank
+        let t = cut(String(s.prefix(LONG / 2)))
+        if t.count == n, t.hasSuffix("…") { return t }
+    }
+    return cut(s)
 }
 
 func quote(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "'") + "\"" }
@@ -227,11 +237,46 @@ func tidyLabel(_ s: String) -> String {
         digits = t.utf8.reduce(0) { $0 + ($1 >= 48 && $1 <= 57 ? 1 : 0) }
     }
     if t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
-    if digits < 6 { return t }   // the pattern below is slow, and this runs for every label
-    // Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
-    while let m = t.range(of: #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#, options: .regularExpression) {
-        t.replaceSubrange(m, with: t[m].filter { $0 != " " && $0 != "," })
+    if digits < 6 || !maySpellDigits(t) { return t }   // the pattern below is slow, and this runs for every label
+    // One pass: joined digits can't be part of another match.
+    let all = t as NSString
+    var out = "", at = 0
+    for m in SPELLED.matches(in: t, range: NSRange(location: 0, length: all.length)) {
+        out += all.substring(with: NSRange(location: at, length: m.range.location - at))
+        out += all.substring(with: m.range).filter { $0 != " " && $0 != "," }
+        at = m.range.location + m.range.length
     }
+    return at == 0 ? t : out + all.substring(from: at)
+}
+
+/// Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
+private let SPELLED = try! NSRegularExpression(pattern: #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#)
+
+/// Could SPELLED match? Six digits with one space or comma between each (any letter outside ASCII may be a digit).
+private func maySpellDigits(_ s: String) -> Bool {
+    var s = s
+    return s.withUTF8 { b in
+        func digit(_ i: Int) -> Bool { i < b.count && (b[i] >= 48 && b[i] <= 57 || b[i] >= 0xC0) }
+        var run = 0, i = 0
+        while i < b.count {
+            var end = i + 1
+            while end < b.count, b[end] & 0xC0 == 0x80 { end += 1 }
+            run = digit(i) ? run + 1 : 0
+            if run >= 6 { return true }
+            if run > 0, end < b.count, b[end] == 32 || b[end] == 44, digit(end + 1) { i = end + 1 } else { run = 0; i = end }
+        }
+        return false
+    }
+}
+
+/// tidyLabel for a value that's clipped to `n` characters anyway: a long one is only tidied at its start.
+func tidyStart(_ s: String, _ n: Int) -> String {
+    if s.utf16.count <= LONG { return tidyLabel(s) }
+    let start = String(s.prefix(LONG / 2)), t = tidyLabel(start)
+    // The cut can only change the last few characters (a digit run or double space across it), so they must not show.
+    // tidyLabel counts ASCII digits in the whole text before it joins other ones.
+    if t.trimmingCharacters(in: .whitespacesAndNewlines).count < n + 40
+        || start.unicodeScalars.contains(where: { $0.value > 127 && $0.properties.generalCategory == .decimalNumber }) { return tidyLabel(s) }
     return t
 }
 
@@ -379,9 +424,11 @@ func build(_ n: Node) -> [Item] {
     let it = Item(n, r, label, true)
     it.interactive = interactive
     // Drop children that only repeat this element's label; unwrap same-label wrappers.
-    let value = n.value.map(tidyLabel) ?? ""
+    let raw = n.value ?? "", long = raw.utf16.count > LONG
+    lazy var value = tidyLabel(raw)
+    lazy var start = clip(tidyStart(raw, 60), 60)
     it.kids = kids.flatMap { k -> [Item] in
-        if isText(k), k.label == label || (!value.isEmpty && k.label == value) { return [] }
+        if isText(k), k.label == label || (!raw.isEmpty && (!long || clip(k.label, 60) == start) && !value.isEmpty && k.label == value) { return [] }
         if k.label == label, !k.interactive || interactive { return k.kids }
         return [k]
     }
@@ -424,7 +471,12 @@ func line(_ it: Item, depth: Int) -> String {
     if !it.label.isEmpty { s += " " + quote(clip(it.label, 80)) }
     if !it.hint.isEmpty { s += " (" + clip(it.hint, 50) + ")" }
     let n = it.node
-    if VALUE_ROLES.contains(it.role), let v = n.value.map(tidyLabel), !v.isEmpty, v != it.label { s += " = " + quote(clip(v, 60)) }
+    if VALUE_ROLES.contains(it.role), let raw = n.value {
+        let v = tidyStart(raw, 60), shown = clip(v, 60)
+        // Two long texts that start the same still have to be compared in full.
+        let same = raw.utf16.count <= LONG ? v == it.label : clip(it.label, 60) == shown && tidyLabel(raw) == it.label
+        if !v.isEmpty, !same { s += " = " + quote(shown) }
+    }
     if ["slider", "stepper"].contains(it.role) {
         let mm = attrs(n.el, ["AXValue", "AXMinValue", "AXMaxValue"]).map { ($0 as? NSNumber)?.doubleValue }
         func f(_ d: Double) -> String { d == d.rounded() ? (Int(exactly: d).map(String.init) ?? String(format: "%g", d)) : String(format: "%.2f", d) }
