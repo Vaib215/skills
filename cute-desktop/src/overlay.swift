@@ -219,6 +219,7 @@ final class Mark {
     var targets: [Target]
     let born = Date()
     let dies: Date
+    var image: NSImage? = nil    // op "tell": the finished answer, drawn once (see drawTell); goes when the mark goes
     init(_ c: OverlayCmd) {
         op = c.op
         text = c.text ?? ""
@@ -241,6 +242,8 @@ final class Mark {
         let fadeOut = min(1, max(0, dies.timeIntervalSince(now) / 0.3))
         return CGFloat(min(fadeIn, fadeOut))
     }
+    /// Would drawing it again give the same picture? Everything else pulses, moves or types.
+    func still(_ now: Date) -> Bool { (op == "tell" || op == "note") && alpha(now) == 1 }
 }
 
 let accent = NSColor(calibratedRed: 1.0, green: 0.38, blue: 0.55, alpha: 1)
@@ -313,7 +316,7 @@ final class OverlayView: NSView {
             case "act":
                 drawAct(m, a, now)
             case "tell":
-                if let t = m.targets.first { tell(m.text, local(t.frame), m.kind, a) }
+                if let t = m.targets.first { drawTell(m, local(t.frame), a, dirty) }
             case "note":
                 let size = bubbleSize(m.text)
                 bubble(m.text, CGRect(x: mainTop.x - size.width / 2, y: mainTop.y, width: size.width, height: size.height), a)
@@ -432,6 +435,26 @@ final class OverlayView: NSView {
         return CGSize(width: ceil(b.width) + 26, height: ceil(b.height) + 18)
     }
 
+    /// The answer's shade is 24 see-through layers, by far the slowest thing here, so keep the answer as a
+    /// picture. NSImage draws it at each screen's own scale, and again when that changes.
+    func drawTell(_ m: Mark, _ r: CGRect, _ a: CGFloat, _ dirty: CGRect) {
+        let box = r.insetBy(dx: -60, dy: -50).integral   // the shade reaches 47 pt out; whole points keep the text sharp
+        guard box.intersects(dirty) else { return }
+        if m.image == nil {
+            let (text, tone, ink) = (m.text, m.kind, self.ink)   // not `m`: it holds the picture
+            m.image = NSImage(size: box.size, flipped: true) { [weak self] _ in
+                guard let self else { return false }
+                let t = NSAffineTransform()
+                t.translateX(by: -box.minX, yBy: -box.minY)
+                t.concat()
+                self.ink = ink
+                self.tell(text, r, tone, 1)
+                return true
+            }
+        }
+        m.image?.draw(in: box, from: .zero, operation: .sourceOver, fraction: a, respectFlipped: true, hints: nil)
+    }
+
     /// An answer written on the screen itself: no card, just text that reads on the calm area under it.
     func tell(_ text: String, _ r: CGRect, _ tone: String, _ a: CGFloat) {
         // White text over a soft, feathered shade: reads on any background, even video that moves
@@ -529,6 +552,7 @@ final class OverlayDaemon: NSObject {
     var windows: [NSWindow] = []
     let view = OverlayView()   // draws everything, in one space covering all screens; shown through a window per screen
     var lastActivity = Date()
+    var settled = false   // the last frame asked for is still right: nothing on it moves
 
     func start() {
         layout()
@@ -559,6 +583,7 @@ final class OverlayDaemon: NSObject {
         view.mainBottom = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + (main.frame.maxY - main.visibleFrame.minY))
         view.mainTop = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + menuBar + 14)
         view.screens = screens.map { CGRect(x: $0.frame.minX - union.minX, y: union.maxY - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height) }
+        view.marks.forEach { $0.image = nil }
         windows.forEach { $0.orderOut(nil) }
         windows = zip(screens, view.screens).map { screen, part in
             let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -581,6 +606,7 @@ final class OverlayDaemon: NSObject {
 
     func handle(_ c: OverlayCmd) {
         lastActivity = Date()
+        settled = false
         switch c.op {
         case "clear":
             // From a worker's `guide`: only its own drawings. The `clear` command names no worker: everything.
@@ -633,7 +659,10 @@ final class OverlayDaemon: NSObject {
         let before = view.marks.count
         view.marks.removeAll { $0.dies < now }
         let cursorVisible = view.anyCursorVisible
-        if !view.marks.isEmpty || before != 0 || cursorVisible { redraw() }
+        // An answer sits still between its fades: one frame after the last change is enough.
+        let still = !cursorVisible && view.marks.allSatisfy { $0.still(now) }
+        if !still || !settled || view.marks.count != before { redraw() }
+        settled = still
         if view.marks.isEmpty && !cursorVisible {
             for w in windows where w.isVisible { w.orderOut(nil) }
             if now.timeIntervalSince(lastActivity) > 600 { exit(0) }
