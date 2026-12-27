@@ -216,29 +216,43 @@ func prettyKeys(_ combo: String) -> String {
 final class Follow {
     private var el: AXUIElement? = nil
     private var name = "", at: CGRect? = nil      // as it was when last seen
-    private var looked = Date.distantPast         // when the last proper lookup ended,
-    private var took = 0.0, rest = 4.0            // how long it took, and how many times that to wait before the next
+    private var words: String? = nil              // beside it, for one of several with the same name; nil = can't tell cheaply
+    private var askWords = Date.distantPast       // when to read those again
+    private var looked = Date.distantPast, changed = Date.distantPast   // when the last proper lookup ended; when it was last lost
+    private var took = 0.0, rest = 4.0            // how long that lookup took, and how many times that to wait before the next
 
-    /// Where it is now; nil = unknown, leave the drawing where it is.
-    func frame(_ ref: Ref, _ t: Target) -> CGRect? {
+    /// Where it is now; nil = unknown, leave the drawing where it is. `sharing` = how many are being followed.
+    func frame(_ ref: Ref, _ t: Target, sharing: Int) -> CGRect? {
         if let el {
             let (now, f) = glance(el)
-            if let f, now == name {
-                // A same-named one that moves may be a reused list row: check again soon.
-                if f != at, ref.k != nil { rest = 4 }
+            var same = f != nil && now == name
+            // A list may reuse a row for someone else: the same button, but other words beside it.
+            if same, words != nil, Date() >= askWords, let w = beside(el), w != words { same = false }
+            if same {
+                if f != at, ref.k != nil, words == nil { rest = 4 }   // may be a reused row too: check again soon
                 at = f
-            } else { self.el = nil; rest = 4 }
+            } else {
+                self.el = nil; rest = 4
+                // Look right away, unless it keeps changing.
+                if Date().timeIntervalSince(changed) >= took * 20 { looked = .distantPast }
+                changed = Date()
+            }
         }
         let seen = el == nil ? nil : at
         // Held or lost, look it up properly now and then: at most a fifth of the time, a twentieth once it's quiet.
         let start = Date()
-        guard start.timeIntervalSince(looked) >= took * rest else { return seen }
-        defer { looked = Date(); took = looked.timeIntervalSince(start); rest = min(20, rest * 2) }
+        guard start.timeIntervalSince(looked) >= took * rest * Double(sharing) else { return seen }
+        var sure = true
+        defer { looked = Date(); took = looked.timeIntervalSince(start); rest = sure ? min(20, max(4, rest * 2)) : 0 }
         do {
             let (found, _) = try resolveRef(ref, pid: t.pid, window: t.window)
             let (now, f) = glance(found)
             guard let now, let f else { el = nil; return nil }
             el = found; name = now; at = f
+            let w = ref.k != nil && !(ref.c ?? "").isEmpty ? beside(found) : nil
+            // Not the words it was seen with: the row may have been reused during the lookup. Look once more before trusting them.
+            sure = w == nil || w == ref.c || w == words
+            words = w
             return f
         } catch {
             if (error as? Fail)?.stale == true { el = nil; return nil }
@@ -246,20 +260,56 @@ final class Follow {
         }
     }
 
-    /// Its role and name, and its frame. Only an element named by what's inside it (a table row) takes more than one question.
-    private func glance(_ el: AXUIElement) -> (String?, CGRect?) {
+    private func ask(_ el: AXUIElement) -> Node? {
         let v = attrs(el, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXPosition", "AXSize"])
-        guard let role = str(v[0]), let p = axPoint(v[6]), let s = axSize(v[7]) else { return (nil, nil) }
+        guard let role = str(v[0]) else { return nil }
         let n = Node(el, [])
         n.role = role; n.sub = str(v[1]) ?? ""; n.title = str(v[2]) ?? ""; n.desc = str(v[3]) ?? ""
         n.value = str(v[4]); n.placeholder = str(v[5]) ?? ""
+        if let p = axPoint(v[6]), let s = axSize(v[7]) { n.frame = CGRect(origin: p, size: s) }
+        return n
+    }
+
+    /// Its role and name, and its frame. Only an element named by what's inside it (a table row) takes more than one question.
+    private func glance(_ el: AXUIElement) -> (String?, CGRect?) {
+        guard let n = ask(el), let f = n.frame else { return (nil, nil) }
         let r = shortRole(n)
         var name = baseLabel(n, r)
         if name.isEmpty, INTERACTIVE.contains(r) || ["image", "cell", "group"].contains(r) {
             var inside = Reader(clip: .infinite)
             name = inside.read(el).map(liveLabel) ?? ""
         }
-        return ("\(r) \(name)", CGRect(origin: p, size: s))
+        return ("\(r) \(name)", f)
+    }
+
+    /// The words in the smallest box around it that has any (see nearbyText), only to notice that they changed.
+    /// nil = none found within a few dozen questions, or the app is slow to answer.
+    private func beside(_ el: AXUIElement) -> String? {
+        let start = Date()
+        defer { askWords = Date().addingTimeInterval(10 * Date().timeIntervalSince(start)) }
+        var skip = el, left = 60
+        var out: [String] = []
+        func walk(_ box: AXUIElement) {
+            var kids: CFArray?   // no more than can be read: a list may have thousands
+            guard AXUIElementCopyAttributeValues(box, "AXChildren" as CFString, 0, left + 1, &kids) == .success else { return }
+            for k in (kids as? [AXUIElement]) ?? [] where !CFEqual(k, skip) {
+                left -= 1
+                if left < 0 || Date().timeIntervalSince(start) > 0.3 { left = -1; return }
+                guard let n = ask(k) else { continue }
+                let r = shortRole(n)
+                if r == "text" || r == "heading" { out.append(itemLabel(n, r, interactive: false)) }
+                else if !VALUE_ROLES.contains(r) { walk(k); if left < 0 { return } }
+            }
+        }
+        for _ in 0..<6 {
+            guard let box = axEl(attr(skip, "AXParent")), let role = str(attr(box, "AXRole")), !["AXWindow", "AXWebArea"].contains(role) else { return nil }
+            walk(box)
+            if left < 0 { return nil }
+            out.removeAll { $0.isEmpty }
+            if !out.isEmpty { return out.joined(separator: " · ") }
+            skip = box
+        }
+        return nil
     }
 }
 
@@ -727,12 +777,20 @@ final class OverlayDaemon: NSObject {
         }
         if todo.isEmpty { return }
         tracking = true
+        follow(todo[...], of: todo.count)
+    }
+
+    /// One after the other, each back through the main thread: one cleared meanwhile isn't looked up.
+    /// In this process only the queue may ask apps things: the caches behind appElement aren't locked.
+    private func follow(_ todo: ArraySlice<(Mark, Int, Ref, Target)>, of n: Int) {
+        guard let (m, i, ref, t) = todo.first else { tracking = false; return }
+        guard view.marks.contains(where: { $0 === m }) else { return follow(todo.dropFirst(), of: n) }
         trackQueue.async {
-            for (m, i, ref, t) in todo {
-                guard let f = m.follows[i].frame(ref, t) else { continue }
-                DispatchQueue.main.async { m.targets[i].frame = [f.minX, f.minY, f.width, f.height] }
+            let f = m.follows[i].frame(ref, t, sharing: n)
+            DispatchQueue.main.async {
+                if let f { m.targets[i].frame = [f.minX, f.minY, f.width, f.height] }
+                self.follow(todo.dropFirst(), of: n)
             }
-            DispatchQueue.main.async { self.tracking = false }
         }
     }
 }
