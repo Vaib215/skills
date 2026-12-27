@@ -184,10 +184,12 @@ struct Reader {
         hasher.combine(n.enabled); hasher.combine(n.selected)
         if depth < 60 {
             let kids = children(el, role: n.role, kids: inScroll ? attr(el, "AXChildren") : v[10])
-            let whereFirst = mostlyOff(kids)
+            let whereFirst = mostlyOff(kids), before = hasher
             for (i, c) in kids.enumerated() {
                 if let k = read(c, path + [i], depth: depth + 1, inScroll: n.role == "AXScrollArea", whereFirst: whereFirst) { k.parent = n; n.kids.append(k) }
             }
+            // macOS puts an empty part into the window's own green button a second after it opens: not something a click did.
+            if ["AXFullScreenButton", "AXZoomButton", "AXMinimizeButton", "AXCloseButton"].contains(n.sub) { hasher = before }
         }
         return n
     }
