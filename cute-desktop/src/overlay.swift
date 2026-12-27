@@ -272,7 +272,6 @@ final class Mark {
     let follows: [Follow]        // one per target
     let born = Date()
     let dies: Date
-    var image: NSImage? = nil    // op "tell": the finished answer, drawn once (see drawTell); goes when the mark goes
     init(_ c: OverlayCmd) {
         op = c.op
         text = c.text ?? ""
@@ -370,7 +369,7 @@ final class OverlayView: NSView {
             case "act":
                 drawAct(m, a, now)
             case "tell":
-                if let t = m.targets.first { drawTell(m, local(t.frame), a, dirty) }
+                if let t = m.targets.first { tell(m.text, local(t.frame), m.kind, a) }
             case "note":
                 let size = bubbleSize(m.text)
                 bubble(m.text, CGRect(x: mainTop.x - size.width / 2, y: mainTop.y, width: size.width, height: size.height), a)
@@ -489,38 +488,31 @@ final class OverlayView: NSView {
         return CGSize(width: ceil(b.width) + 26, height: ceil(b.height) + 18)
     }
 
-    /// The answer's shade is 24 see-through layers, by far the slowest thing here, so keep the answer as a
-    /// picture. NSImage draws it at each screen's own scale, and again when that changes.
-    func drawTell(_ m: Mark, _ r: CGRect, _ a: CGFloat, _ dirty: CGRect) {
-        let box = r.insetBy(dx: -60, dy: -50).integral   // the shade reaches 47 pt out; whole points keep the text sharp
-        guard box.intersects(dirty) else { return }
-        if m.image == nil {
-            let (text, tone, ink) = (m.text, m.kind, self.ink)   // not `m`: it holds the picture
-            m.image = NSImage(size: box.size, flipped: true) { [weak self] _ in
-                guard let self else { return false }
-                let t = NSAffineTransform()
-                t.translateX(by: -box.minX, yBy: -box.minY)
-                t.concat()
-                self.ink = ink
-                self.tell(text, r, tone, 1)
-                return true
-            }
-        }
-        m.image?.draw(in: box, from: .zero, operation: .sourceOver, fraction: a, respectFlipped: true, hints: nil)
-    }
-
     /// An answer written on the screen itself: no card, just text that reads on the calm area under it.
     func tell(_ text: String, _ r: CGRect, _ tone: String, _ a: CGFloat) {
         // White text over a soft, feathered shade: reads on any background, even video that moves
         // after the spot was picked. No edges, so it doesn't look like a card.
         let layers = 24
         let each: CGFloat = (tone == "backed" ? 0.075 : tone == "light" ? 0.034 : 0.026) * a   // backed: over busy content
-        for i in 0..<layers {
+        // Painting 24 full layers over each other is slow. Paint only the ring each one adds, as dark as the
+        // layers up to there make it; adding (plusLighter) keeps the seams between rings invisible.
+        func layer(_ i: Int) -> NSBezierPath {
             let grow = CGFloat(layers - i) * 1.6
             let rr = r.insetBy(dx: -8 - grow, dy: -4 - grow * 0.75)
-            let p = NSBezierPath(roundedRect: rr, xRadius: rr.height / 2, yRadius: rr.height / 2)
-            NSColor(white: 0.02, alpha: each).setFill()
-            p.fill()
+            return NSBezierPath(roundedRect: rr, xRadius: rr.height / 2, yRadius: rr.height / 2)
+        }
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.beginTransparencyLayer(in: r.insetBy(dx: -50, dy: -36), auxiliaryInfo: nil)
+            ctx.setBlendMode(.plusLighter)
+            for i in 0..<layers {
+                let p = layer(i)
+                if i + 1 < layers { p.append(layer(i + 1)); p.windingRule = .evenOdd }
+                NSColor(white: 0.02, alpha: 1 - pow(1 - each, CGFloat(i + 1))).setFill()
+                p.fill()
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
         }
         let sh = NSShadow()
         sh.shadowColor = NSColor.black.withAlphaComponent(0.85 * a)
@@ -637,7 +629,6 @@ final class OverlayDaemon: NSObject {
         view.mainBottom = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + (main.frame.maxY - main.visibleFrame.minY))
         view.mainTop = CGPoint(x: main.frame.midX - union.minX, y: (main.frame.maxY - union.maxY) * -1 + menuBar + 14)
         view.screens = screens.map { CGRect(x: $0.frame.minX - union.minX, y: union.maxY - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height) }
-        view.marks.forEach { $0.image = nil }
         windows.forEach { $0.orderOut(nil) }
         windows = zip(screens, view.screens).map { screen, part in
             let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
