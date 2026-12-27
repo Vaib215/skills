@@ -211,18 +211,122 @@ func prettyKeys(_ combo: String) -> String {
 
 // MARK: - daemon side
 
+/// The element a drawing points at, held on to so that following it is one question to its app instead of
+/// a read of the whole window (which blocks the app's own main thread). Used only on the tracking queue.
+final class Follow {
+    private var el: AXUIElement? = nil
+    private var name = "", at: CGRect? = nil      // as it was when last seen
+    private var words: String? = nil              // beside it, for one of several with the same name; nil = can't tell cheaply
+    private var askWords = Date.distantPast       // when to read those again
+    private var looked = Date.distantPast, changed = Date.distantPast   // when the last proper lookup ended; when it was last lost
+    private var took = 0.0, rest = 4.0            // how long that lookup took, and how many times that to wait before the next
+
+    /// Where it is now; nil = unknown, leave the drawing where it is. `sharing` = how many are being followed.
+    func frame(_ ref: Ref, _ t: Target, sharing: Int) -> CGRect? {
+        if let el {
+            let (now, f) = glance(el)
+            var same = f != nil && now == name
+            // A list may reuse a row for someone else: the same button, but other words beside it.
+            if same, words != nil, Date() >= askWords, let w = beside(el), w != words { same = false }
+            if same {
+                if f != at, ref.k != nil, words == nil { rest = 4 }   // may be a reused row too: check again soon
+                at = f
+            } else {
+                self.el = nil; rest = 4
+                // Look right away, unless it keeps changing.
+                if Date().timeIntervalSince(changed) >= took * 20 { looked = .distantPast }
+                changed = Date()
+            }
+        }
+        let seen = el == nil ? nil : at
+        // Held or lost, look it up properly now and then: at most a fifth of the time, a twentieth once it's quiet.
+        let start = Date()
+        guard start.timeIntervalSince(looked) >= took * rest * Double(sharing) else { return seen }
+        var sure = true
+        defer { looked = Date(); took = looked.timeIntervalSince(start); rest = sure ? min(20, max(4, rest * 2)) : 0 }
+        do {
+            let (found, _) = try resolveRef(ref, pid: t.pid, window: t.window)
+            let (now, f) = glance(found)
+            guard let now, let f else { el = nil; return nil }
+            el = found; name = now; at = f
+            let w = ref.k != nil && !(ref.c ?? "").isEmpty ? beside(found) : nil
+            // Not the words it was seen with: the row may have been reused during the lookup. Look once more before trusting them.
+            sure = w == nil || w == ref.c || w == words
+            words = w
+            return f
+        } catch {
+            if (error as? Fail)?.stale == true { el = nil; return nil }
+            return seen   // the app is busy: that says nothing about the element
+        }
+    }
+
+    private func ask(_ el: AXUIElement) -> Node? {
+        let v = attrs(el, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXPosition", "AXSize"])
+        guard let role = str(v[0]) else { return nil }
+        let n = Node(el, [])
+        n.role = role; n.sub = str(v[1]) ?? ""; n.title = str(v[2]) ?? ""; n.desc = str(v[3]) ?? ""
+        n.value = str(v[4]); n.placeholder = str(v[5]) ?? ""
+        if let p = axPoint(v[6]), let s = axSize(v[7]) { n.frame = CGRect(origin: p, size: s) }
+        return n
+    }
+
+    /// Its role and name, and its frame. Only an element named by what's inside it (a table row) takes more than one question.
+    private func glance(_ el: AXUIElement) -> (String?, CGRect?) {
+        guard let n = ask(el), let f = n.frame else { return (nil, nil) }
+        let r = shortRole(n)
+        var name = baseLabel(n, r)
+        if name.isEmpty, INTERACTIVE.contains(r) || ["image", "cell", "group"].contains(r) {
+            var inside = Reader(clip: .infinite)
+            name = inside.read(el).map(liveLabel) ?? ""
+        }
+        return ("\(r) \(name)", f)
+    }
+
+    /// The words in the smallest box around it that has any (see nearbyText), only to notice that they changed.
+    /// nil = none found within a few dozen questions, or the app is slow to answer.
+    private func beside(_ el: AXUIElement) -> String? {
+        let start = Date()
+        defer { askWords = Date().addingTimeInterval(10 * Date().timeIntervalSince(start)) }
+        var skip = el, left = 60
+        var out: [String] = []
+        func walk(_ box: AXUIElement) {
+            var kids: CFArray?   // no more than can be read: a list may have thousands
+            guard AXUIElementCopyAttributeValues(box, "AXChildren" as CFString, 0, left + 1, &kids) == .success else { return }
+            for k in (kids as? [AXUIElement]) ?? [] where !CFEqual(k, skip) {
+                left -= 1
+                if left < 0 || Date().timeIntervalSince(start) > 0.3 { left = -1; return }
+                guard let n = ask(k) else { continue }
+                let r = shortRole(n)
+                if r == "text" || r == "heading" { out.append(itemLabel(n, r, interactive: false)) }
+                else if !VALUE_ROLES.contains(r) { walk(k); if left < 0 { return } }
+            }
+        }
+        for _ in 0..<6 {
+            guard let box = axEl(attr(skip, "AXParent")), let role = str(attr(box, "AXRole")), !["AXWindow", "AXWebArea"].contains(role) else { return nil }
+            walk(box)
+            if left < 0 { return nil }
+            out.removeAll { $0.isEmpty }
+            if !out.isEmpty { return out.joined(separator: " · ") }
+            skip = box
+        }
+        return nil
+    }
+}
+
 final class Mark {
     let op: String
     let worker: String
     let kind: String
     let text: String
     var targets: [Target]
+    let follows: [Follow]        // one per target
     let born = Date()
     let dies: Date
     init(_ c: OverlayCmd) {
         op = c.op
         text = c.text ?? ""
         targets = c.targets
+        follows = c.targets.map { _ in Follow() }
         let life: Double
         switch c.kind ?? c.op {
         case "flash": life = 0.7
@@ -241,6 +345,8 @@ final class Mark {
         let fadeOut = min(1, max(0, dies.timeIntervalSince(now) / 0.3))
         return CGFloat(min(fadeIn, fadeOut))
     }
+    /// Would drawing it again give the same picture? Everything else pulses, moves or types.
+    func still(_ now: Date) -> Bool { (op == "tell" || op == "note") && alpha(now) == 1 }
 }
 
 let accent = NSColor(calibratedRed: 1.0, green: 0.38, blue: 0.55, alpha: 1)
@@ -313,7 +419,8 @@ final class OverlayView: NSView {
             case "act":
                 drawAct(m, a, now)
             case "tell":
-                if let t = m.targets.first { tell(m.text, local(t.frame), m.kind, a) }
+                // Only on the screen it's on: the shade reaches 47 pt out.
+                if let r = m.targets.first.map({ local($0.frame) }), r.insetBy(dx: -60, dy: -50).intersects(dirty) { tell(m.text, r, m.kind, a) }
             case "note":
                 let size = bubbleSize(m.text)
                 bubble(m.text, CGRect(x: mainTop.x - size.width / 2, y: mainTop.y, width: size.width, height: size.height), a)
@@ -438,12 +545,25 @@ final class OverlayView: NSView {
         // after the spot was picked. No edges, so it doesn't look like a card.
         let layers = 24
         let each: CGFloat = (tone == "backed" ? 0.075 : tone == "light" ? 0.034 : 0.026) * a   // backed: over busy content
-        for i in 0..<layers {
+        // Painting 24 full layers over each other is slow. Paint only the ring each one adds, as dark as the
+        // layers up to there make it; adding (plusLighter) keeps the seams between rings invisible.
+        func layer(_ i: Int) -> NSBezierPath {
             let grow = CGFloat(layers - i) * 1.6
             let rr = r.insetBy(dx: -8 - grow, dy: -4 - grow * 0.75)
-            let p = NSBezierPath(roundedRect: rr, xRadius: rr.height / 2, yRadius: rr.height / 2)
-            NSColor(white: 0.02, alpha: each).setFill()
-            p.fill()
+            return NSBezierPath(roundedRect: rr, xRadius: rr.height / 2, yRadius: rr.height / 2)
+        }
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.beginTransparencyLayer(in: r.insetBy(dx: -50, dy: -36), auxiliaryInfo: nil)
+            ctx.setBlendMode(.plusLighter)
+            for i in 0..<layers {
+                let p = layer(i)
+                if i + 1 < layers { p.append(layer(i + 1)); p.windingRule = .evenOdd }
+                NSColor(white: 0.02, alpha: 1 - pow(1 - each, CGFloat(i + 1))).setFill()
+                p.fill()
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
         }
         let sh = NSShadow()
         sh.shadowColor = NSColor.black.withAlphaComponent(0.85 * a)
@@ -529,6 +649,7 @@ final class OverlayDaemon: NSObject {
     var windows: [NSWindow] = []
     let view = OverlayView()   // draws everything, in one space covering all screens; shown through a window per screen
     var lastActivity = Date()
+    var settled = false   // the last frame asked for is still right: nothing on it moves
 
     func start() {
         layout()
@@ -581,6 +702,7 @@ final class OverlayDaemon: NSObject {
 
     func handle(_ c: OverlayCmd) {
         lastActivity = Date()
+        settled = false
         switch c.op {
         case "clear":
             // From a worker's `guide`: only its own drawings. The `clear` command names no worker: everything.
@@ -633,7 +755,10 @@ final class OverlayDaemon: NSObject {
         let before = view.marks.count
         view.marks.removeAll { $0.dies < now }
         let cursorVisible = view.anyCursorVisible
-        if !view.marks.isEmpty || before != 0 || cursorVisible { redraw() }
+        // An answer sits still between its fades: one frame after the last change is enough.
+        let still = !cursorVisible && view.marks.allSatisfy { $0.still(now) }
+        if !still || !settled || view.marks.count != before { redraw() }
+        settled = still
         if view.marks.isEmpty && !cursorVisible {
             for w in windows where w.isVisible { w.orderOut(nil) }
             if now.timeIntervalSince(lastActivity) > 600 { exit(0) }
@@ -642,13 +767,30 @@ final class OverlayDaemon: NSObject {
         }
     }
 
+    /// Asking an app where its element is can take long (big window, busy app): never on the drawing thread.
+    let trackQueue = DispatchQueue(label: "track", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    var tracking = false
+
     func track() {
-        for m in view.marks where m.op != "flash" {
-            for i in m.targets.indices {
-                guard let ref = m.targets[i].ref,
-                      let (el, _) = try? resolveRef(ref, pid: m.targets[i].pid, window: m.targets[i].window),
-                      let f = frameOf(el) else { continue }
-                m.targets[i].frame = [f.minX, f.minY, f.width, f.height]
+        if tracking { return }   // the last round is still waiting for an app
+        let todo = view.marks.filter { $0.op != "flash" }.flatMap { m in
+            m.targets.indices.compactMap { i in m.targets[i].ref.map { (m, i, $0, m.targets[i]) } }
+        }
+        if todo.isEmpty { return }
+        tracking = true
+        follow(todo[...], of: todo.count)
+    }
+
+    /// One after the other, each back through the main thread: one cleared meanwhile isn't looked up.
+    /// In this process only the queue may ask apps things: the caches behind appElement aren't locked.
+    private func follow(_ todo: ArraySlice<(Mark, Int, Ref, Target)>, of n: Int) {
+        let todo = todo.drop { gone in !view.marks.contains { $0 === gone.0 } }
+        guard let (m, i, ref, t) = todo.first else { tracking = false; return }
+        trackQueue.async {
+            let f = m.follows[i].frame(ref, t, sharing: n)
+            DispatchQueue.main.async {
+                if let f { m.targets[i].frame = [f.minX, f.minY, f.width, f.height] }
+                self.follow(todo.dropFirst(), of: n)
             }
         }
     }

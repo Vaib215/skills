@@ -29,6 +29,7 @@ How it gets precise without a phoneme recogniser:
   5. Emotion: shapes are remapped per segment (happy talks through a smile, angry through teeth…).
 """
 import argparse, json, re, subprocess, sys
+from functools import lru_cache
 
 import numpy as np
 
@@ -196,6 +197,18 @@ def align_word(ph, s, e, env, hop):
     return [(edges[i], edges[i + 1], ph[i]) for i in range(len(ph))]
 
 
+def locate(segs, times):
+    """Which phoneme owns each frame time, in one pass. Phonemes may overlap and be in any order.
+    Returns, per time, the index of the first phoneme sounding and of the last one listed that is over
+    (-1 = none), and per phoneme whether any time lands inside it."""
+    begin, end = (np.searchsorted(times, [sg[k] for sg in segs]) for k in (0, 1))
+    now, past = np.full(len(times), -1), np.full(len(times) + 1, -1)
+    for i in reversed(range(len(segs))):  # backwards, so the first of overlapping phonemes stays on top
+        now[begin[i]:end[i]] = i
+    np.maximum.at(past, end, np.arange(len(segs)))
+    return now, np.maximum.accumulate(past), begin < end
+
+
 # ---------- forced alignment of a known script onto ASR word timings ----------
 def _clean(t):
     return re.sub(r"[^\u0900-\u097Fa-z0-9]", "", t.lower())
@@ -203,7 +216,6 @@ def _clean(t):
 
 def _sim(a, b):
     import difflib
-    a, b = _clean(a), _clean(b)
     if not a or not b:
         return 0.3  # garbled ASR token: neutral
     return difflib.SequenceMatcher(None, a, b).ratio()
@@ -211,34 +223,52 @@ def _sim(a, b):
 
 def align_script(script_words, asr):
     """DP over (script i, asr j) with 1:1, 2:1 and 1:2 steps. Returns script words with times.
-    ASR text may be garbled (whisper splits Devanagari bytes); only its timings are trusted."""
+    ASR text may be garbled (whisper splits Devanagari bytes); only its timings are trusted.
+
+    Only cells within `pad` diagonals of the straight path are tried, and the result is still exactly
+    the full table's: every step to a neighbouring diagonal costs at least 0.15, so a path that leaves
+    the band and comes back costs at least `outside`. If the band's best is below that, no outside path
+    can beat or even tie it; if not, the second pass is wide enough that it must be."""
     n, m = len(script_words), len(asr)
     INF = 1e9
-    cost = np.full((n + 1, m + 1), INF); cost[0, 0] = 0
-    back = {}
-    for i in range(n + 1):
-        for j in range(m + 1):
-            c = cost[i, j]
-            if c >= INF:
-                continue
-            steps = [(1, 1), (2, 1), (1, 2), (1, 0), (0, 1)]
-            for di, dj in steps:
-                ni, nj = i + di, j + dj
-                if ni > n or nj > m:
-                    continue
-                if (di, dj) == (1, 1):
-                    k = 1 - _sim(script_words[i], asr[j]["text"])
-                elif (di, dj) == (2, 1):
-                    k = 1 - _sim(script_words[i] + script_words[i + 1], asr[j]["text"]) + 0.15
-                elif (di, dj) == (1, 2):
-                    k = 1 - _sim(script_words[i], asr[j]["text"] + asr[j + 1]["text"]) + 0.15
-                else:
-                    k = 1.2  # skip a word on either side
-                if c + k < cost[ni, nj]:
-                    cost[ni, nj] = c + k; back[(ni, nj)] = (i, j, di, dj)
+    # (script words, asr words, extra cost); a step without words on both sides skips a word
+    steps = [(1, 1, 0), (2, 1, 0.15), (1, 2, 0.15), (1, 0, 1.2), (0, 1, 1.2)]
+    ws, wa = [_clean(w) for w in script_words], [_clean(w["text"]) for w in asr]
+    ws, wa = ((None, w, [x + y for x, y in zip(w, w[1:])]) for w in (ws, wa))  # [1] words, [2] joined pairs
+    sim = lru_cache(maxsize=1 << 17)(_sim)
+    pad, total = 32, INF
+    while True:
+        lo, hi = min(0, m - n) - pad, max(0, m - n) + pad
+        cost = [[INF] * (m + 1) for _ in range(3)]; cost[0][0] = 0  # this row and the two it can reach
+        back = [bytearray(m + 1) for _ in range(n + 1)]
+        for i in range(n + 1):
+            for j in range(max(0, i + lo), min(m, i + hi) + 1):
+                c = cost[0][j]
+                if c + 0.15 * abs((m - j) - (n - i)) > total + 1e-6:
+                    continue  # already dearer than the first pass's whole path: not on the best one
+                for s, (di, dj, k) in enumerate(steps):
+                    ni, nj = i + di, j + dj
+                    if ni > n or nj > m or c + k >= cost[di][nj]:
+                        continue
+                    if di and dj:
+                        a, b = ws[di][i], wa[dj][j]
+                        # the lengths alone cap the similarity: often enough to rule the step out
+                        if a and b and c + (1 - 2 * min(len(a), len(b)) / (len(a) + len(b)) + k) >= cost[di][nj]:
+                            continue
+                        k = 1 - sim(a, b) + k
+                    if c + k < cost[di][nj]:
+                        cost[di][nj] = c + k; back[ni][nj] = s
+            done = cost[0][m]
+            cost = cost[1:] + [[INF] * (m + 1)]
+        total = done
+        outside = 0.15 * (2 * (pad + 1) + abs(m - n)) - 1e-6
+        if total < outside or pad >= max(n, m):
+            break
+        pad = int(total / 0.3) + 1
     out, ij = [], (n, m)
     while ij != (0, 0):
-        i, j, di, dj = back[ij]
+        di, dj, _ = steps[back[ij[0]][ij[1]]]
+        i, j = ij[0] - di, ij[1] - dj
         if di and dj:
             s0, s1 = asr[j]["start"], asr[j + dj - 1]["end"]
             ws = script_words[i:i + di]
@@ -296,17 +326,17 @@ def main():
     fps, n = a.fps, int(np.ceil(dur * a.fps))
     lead = a.lead / fps
     seg_t = np.array([(s0 + s1) / 2 for s0, s1, _ in segs]) if segs else np.array([])
+    times = [f / fps + lead for f in range(n)]
+    now, past, seen = locate(segs, times)
     frames = []
-    for f in range(n):
-        t = f / fps + lead
+    for f, t in enumerate(times):
         shape = "rest"
-        hit = [sg for sg in segs if sg[0] <= t < sg[1]]
-        if hit:
-            shape = hit[0][2]["v"]
-        else:  # short gap between words: hold the last mouth instead of snapping shut
-            prev = [sg for sg in segs if sg[1] <= t]
-            if prev and t - prev[-1][1] < 0.14:
-                shape = prev[-1][2]["v"] if prev[-1][2]["v"] not in OPEN else "teeth"
+        if now[f] >= 0:
+            shape = segs[now[f]][2]["v"]
+        elif past[f] >= 0:  # short gap between words: hold the last mouth instead of snapping shut
+            _, s1, p = segs[past[f]]
+            if t - s1 < 0.14:
+                shape = p["v"] if p["v"] not in OPEN else "teeth"
         if shape in ("aa", "eh", "o"):
             lv = env[min(len(env) - 1, int(t / hop))]
             if shape == "aa" and lv >= p95:
@@ -318,13 +348,11 @@ def main():
         frames.append(shape)
 
     # critical closures shorter than a frame still get one
-    for s0, s1, p in segs:
-        if p["v"] in CRITICAL:
-            fs = [f for f in range(n) if s0 <= f / fps + lead < s1]
-            if not fs:
-                f = int(round(((s0 + s1) / 2 - lead) * fps))
-                if 0 <= f < n:
-                    frames[f] = p["v"]
+    for (s0, s1, p), ok in zip(segs, seen):
+        if p["v"] in CRITICAL and not ok:
+            f = int(round(((s0 + s1) / 2 - lead) * fps))
+            if 0 <= f < n:
+                frames[f] = p["v"]
 
     # merge 1-frame flickers (keep critical closures)
     for f in range(1, n - 1):

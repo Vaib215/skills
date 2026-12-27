@@ -17,14 +17,27 @@ private struct PSN { var high: UInt32 = 0, low: UInt32 = 0 }
 private let getFront = symbol("GetFrontProcess", (@convention(c) (UnsafeMutableRawPointer) -> Int16).self)
 private let pidOfPSN = symbol("GetProcessPID", (@convention(c) (UnsafeRawPointer, UnsafeMutablePointer<pid_t>) -> Int32).self)
 private let psnOfPid = symbol("GetProcessForPID", (@convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32).self)
+private let makeASN = symbol("_LSASNCreate", (@convention(c) (CFAllocator?, UInt32, UInt32) -> Unmanaged<AnyObject>?).self)
+private let asnInfo = symbol("_LSCopyApplicationInformationItem", (@convention(c) (Int32, AnyObject, CFString) -> Unmanaged<AnyObject>?).self)
 private let postRecord = symbol("SLPSPostEventRecordTo", (@convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> Int32).self)
 private let setWindowLocation = symbol("CGEventSetWindowLocation", (@convention(c) (CGEvent, CGPoint) -> Void).self)
+
+/// The pid behind a process number, from Launch Services. GetProcessPID gives the same answer, but its first
+/// call in a process takes ~40 ms (it connects to the window server). nil = not sure: ask GetProcessPID.
+private func quickPid(_ psn: PSN) -> pid_t? {
+    guard let makeASN, let asnInfo, let asn = makeASN(nil, psn.high, psn.low)?.takeRetainedValue(),
+          let p = (asnInfo(-2, asn, "pid" as CFString)?.takeRetainedValue() as? NSNumber)?.int32Value,   // -2: this login session
+          p > 0, kill(p, 0) == 0 || errno == EPERM else { return nil }
+    return p
+}
 
 /// The front app according to the window server.
 func serverFrontPid() -> pid_t? {
     guard let getFront, let pidOfPSN else { return nil }
     var psn = PSN(), pid: pid_t = 0
-    guard getFront(&psn) == 0, pidOfPSN(&psn, &pid) == 0, pid > 0 else { return nil }
+    guard getFront(&psn) == 0 else { return nil }
+    if let p = quickPid(psn) { return p }
+    guard pidOfPSN(&psn, &pid) == 0, pid > 0 else { return nil }
     return pid
 }
 

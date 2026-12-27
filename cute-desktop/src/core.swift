@@ -70,14 +70,27 @@ func axSize(_ v: AnyObject?) -> CGSize? {
     return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
 }
 
+/// Texts up to this many UTF-16 units take the plain, slow ways below; past it, faster ones with the same result,
+/// and only the start is worked on when only the start is shown.
+let LONG = 4096
+let START = 512   // letters of a long text that are enough for any line
+
 func clip(_ s: String, _ n: Int) -> String {
-    let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-    return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
+    func cut(_ s: String) -> String {
+        let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
+    }
+    if s.utf16.count > LONG {   // a whole document: its start is enough, unless that's nearly all blank
+        let t = cut(String(s.prefix(START)))
+        if t.count == n, t.hasSuffix("…") { return t }
+    }
+    return cut(s)
 }
 
 func quote(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\"", with: "'") + "\"" }
 
-func children(_ el: AXUIElement, role: String, kids: AnyObject?) -> [AXUIElement] {
+/// `kids` is only asked for when needed: as AXChildren, a table hands over every row it has.
+func children(_ el: AXUIElement, role: String, kids: @autoclosure () -> AnyObject?) -> [AXUIElement] {
     if role == "AXTable" || role == "AXOutline" || role == "AXList" {
         // Column headers (to sort, and to know what each value is) followed by the visible rows.
         let header = axEl(attr(el, "AXHeader")).map { [$0] } ?? []
@@ -88,7 +101,7 @@ func children(_ el: AXUIElement, role: String, kids: AnyObject?) -> [AXUIElement
             return header + all   // off-screen rows get dropped by the reader
         }
     }
-    return (kids as? [AXUIElement]) ?? []
+    return (kids() as? [AXUIElement]) ?? []
 }
 
 // MARK: - reading the tree
@@ -101,11 +114,14 @@ final class Node {
     var enabled = true, selected = false
     var kids: [Node] = []
     weak var parent: Node? = nil
+    /// The naming text inside, worked out once. It lives on the node, so it's gone with the reading it came from.
+    /// Only ask when the whole tree has been read.
+    lazy var inside = Names(in: kids)
     init(_ el: AXUIElement, _ path: [Int]) { self.el = el; self.path = path }
 }
 
-let ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren",
-             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue"]
+let ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue",
+             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue", "AXChildren"]
 
 struct Reader {
     var count = 0
@@ -118,11 +134,36 @@ struct Reader {
 
     init(clip: CGRect? = nil) { clipRect = clip }
 
-    mutating func read(_ el: AXUIElement, _ path: [Int] = [], depth: Int = 0) -> Node? {
+    /// Not on screen, by the one test everything here goes by. No size or no answer: can't tell, so it's read.
+    private func isOff(_ f: CGRect?) -> Bool {
+        guard let f, let c = clipRect else { return false }
+        return f.width > 0 && f.height > 0 && !f.intersects(c)
+    }
+
+    /// A long page or list has hundreds of children above and below what shows. Where it's mostly those, each is first
+    /// asked only where it is, and the rest only if it's on screen.
+    private func mostlyOff(_ kids: [AXUIElement]) -> Bool {
+        guard kids.count > 200, clipRect != nil else { return false }
+        var off = 0
+        for i in 0..<8 {
+            let asked = Date()
+            if isOff(frameOf(kids[(2 * i + 1) * kids.count / 16])) { off += 1 }
+            if Date().timeIntervalSince(asked) > 1 { return false }   // not answering: the reader finds out for itself
+        }
+        return off >= 4
+    }
+
+    mutating func read(_ el: AXUIElement, _ path: [Int] = [], depth: Int = 0, inScroll: Bool = false, whereFirst: Bool = false) -> Node? {
         count += 1
         if count > limit || busy { return nil }
         let asked = Date()
-        let v = attrs(el, ATTRS)
+        if whereFirst {
+            let f = frameOf(el)
+            if f == nil, Date().timeIntervalSince(asked) > 1 { busy = true; return nil }
+            if isOff(f) { return nil }
+        }
+        // What scrolls may be a table: see children().
+        let v = attrs(el, inScroll ? ATTRS.dropLast() : ATTRS)
         // One unanswered question means the rest would each wait as long.
         if v[0] == nil, Date().timeIntervalSince(asked) > 1 || Date().timeIntervalSince(started) > 10 { busy = true; return nil }
         let n = Node(el, path)
@@ -131,20 +172,24 @@ struct Reader {
         n.title = str(v[2]) ?? ""
         n.desc = str(v[3]) ?? ""
         n.value = str(v[4])
-        if let p = axPoint(v[6]), let s = axSize(v[7]) { n.frame = CGRect(origin: p, size: s) }
-        n.enabled = (v[8] as? Bool) ?? true
-        n.selected = (v[9] as? Bool) ?? false
-        n.placeholder = str(v[10]) ?? ""
+        if let p = axPoint(v[5]), let s = axSize(v[6]) { n.frame = CGRect(origin: p, size: s) }
+        n.enabled = (v[7] as? Bool) ?? true
+        n.selected = (v[8] as? Bool) ?? false
+        n.placeholder = str(v[9]) ?? ""
         if depth == 0, clipRect == nil, let f = n.frame { clipRect = f }
         // Closed menus (Zed keeps ~100 in its window) have no size on screen; open ones do.
         if depth > 0, n.role == "AXMenu", (n.frame?.width ?? 0) < 1 || (n.frame?.height ?? 0) < 1 { return nil }
-        if depth > 0, let c = clipRect, let f = n.frame, f.width > 0, f.height > 0, !f.intersects(c) { return nil }
+        if depth > 0, isOff(n.frame) { return nil }
         for s in [n.role, n.title, n.desc, n.value ?? ""] { hasher.combine(s) }
         hasher.combine(n.enabled); hasher.combine(n.selected)
         if depth < 60 {
-            for (i, c) in children(el, role: n.role, kids: v[5]).enumerated() {
-                if let k = read(c, path + [i], depth: depth + 1) { k.parent = n; n.kids.append(k) }
+            let kids = children(el, role: n.role, kids: inScroll ? attr(el, "AXChildren") : v[10])
+            let whereFirst = mostlyOff(kids), before = hasher
+            for (i, c) in kids.enumerated() {
+                if let k = read(c, path + [i], depth: depth + 1, inScroll: n.role == "AXScrollArea", whereFirst: whereFirst) { k.parent = n; n.kids.append(k) }
             }
+            // macOS puts an empty part into the window's own green button a second after it opens: not something a click did.
+            if ["AXFullScreenButton", "AXZoomButton", "AXMinimizeButton", "AXCloseButton"].contains(n.sub) { hasher = before }
         }
         return n
     }
@@ -227,11 +272,52 @@ func tidyLabel(_ s: String) -> String {
         digits = t.utf8.reduce(0) { $0 + ($1 >= 48 && $1 <= 57 ? 1 : 0) }
     }
     if t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
-    if digits < 6 { return t }   // the pattern below is slow, and this runs for every label
+    if digits < 6 || !maySpellDigits(t) { return t }   // the pattern below is slow, and this runs for every label
     // Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
-    while let m = t.range(of: #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#, options: .regularExpression) {
-        t.replaceSubrange(m, with: t[m].filter { $0 != " " && $0 != "," })
+    if t.utf16.count <= LONG {
+        while let m = t.range(of: SPELLED, options: .regularExpression) {
+            t.replaceSubrange(m, with: t[m].filter { $0 != " " && $0 != "," })
+        }
+        return t
     }
+    // The same in one pass (starting over after each run takes seconds): joined digits can't be part of another match.
+    let all = t as NSString
+    var out = "", at = 0
+    for m in try! NSRegularExpression(pattern: SPELLED).matches(in: t, range: NSRange(location: 0, length: all.length)) {
+        out += all.substring(with: NSRange(location: at, length: m.range.location - at))
+        out += all.substring(with: m.range).filter { $0 != " " && $0 != "," }
+        at = m.range.location + m.range.length
+    }
+    return at == 0 ? t : out + all.substring(from: at)
+}
+
+private let SPELLED = #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#
+
+/// Could SPELLED match? Six digits with one space or comma between each (any letter outside ASCII may be a digit).
+private func maySpellDigits(_ s: String) -> Bool {
+    var s = s
+    return s.withUTF8 { b in
+        func digit(_ i: Int) -> Bool { i < b.count && (b[i] >= 48 && b[i] <= 57 || b[i] >= 0xC0) }
+        var run = 0, i = 0
+        while i < b.count {
+            var end = i + 1
+            while end < b.count, b[end] & 0xC0 == 0x80 { end += 1 }
+            run = digit(i) ? run + 1 : 0
+            if run >= 6 { return true }
+            if run > 0, end < b.count, b[end] == 32 || b[end] == 44, digit(end + 1) { i = end + 1 } else { run = 0; i = end }
+        }
+        return false
+    }
+}
+
+/// tidyLabel for a value that's clipped to `n` characters anyway: a long one is only tidied at its start.
+func tidyStart(_ s: String, _ n: Int) -> String {
+    if s.utf16.count <= LONG { return tidyLabel(s) }
+    let start = String(s.prefix(START)), t = tidyLabel(start)
+    // The cut can only change the last few characters (a digit run or double space across it), so they must not show.
+    // tidyLabel counts ASCII digits in the whole text before it joins other ones.
+    if t.trimmingCharacters(in: .whitespacesAndNewlines).count < n + 40
+        || start.unicodeScalars.contains(where: { $0.value > 127 && $0.properties.generalCategory == .decimalNumber }) { return tidyLabel(s) }
     return t
 }
 
@@ -298,24 +384,47 @@ func sameSurroundings(_ n: Node, _ was: String, unique: Bool) -> Bool {
     return !words(was).trimmingCharacters(in: .whitespaces).isEmpty && words(now) == words(was)
 }
 
+/// The texts and headings somewhere inside a box, for `nearbyText`.
+struct Names {
+    var letters = 0            // each child counts for 201 at most
+    var named: [Node] = []     // the children that have any
+    var text = ""              // all of it, when it's 200 letters or less
+
+    init(in kids: [Node]) {
+        for k in kids {
+            let c = Names.of(k).letters
+            if c > 0 { named.append(k); letters += c }
+            if letters > 401 { return }   // more than 200 whichever child is left out
+        }
+        if letters <= 200 { text = joined() }
+    }
+
+    func joined(without skip: Node? = nil) -> String {
+        named.filter { $0 !== skip }.map { Names.of($0).text }.joined(separator: " · ")
+    }
+
+    /// What one element adds to its box's names; 201 letters = more than 200, and then `text` isn't used.
+    static func of(_ n: Node) -> (letters: Int, text: String) {
+        let r = shortRole(n)
+        if r == "text" || r == "heading" {
+            let t = itemLabel(n, r, interactive: false)
+            return (min(t.count, 201), t)
+        }
+        if VALUE_ROLES.contains(r) { return (0, "") }   // what's typed in a field isn't a name
+        return (min(n.inside.letters, 201), n.inside.text)
+    }
+}
+
 /// The words next to an element ("Alice" beside a "Delete" button), to tell same-named ones apart.
 /// Empty when nothing close by names it.
 func nearbyText(_ n: Node) -> String {
     var skip = n, up = n.parent
     for _ in 0..<6 {
         guard let box = up, !["AXWindow", "AXWebArea"].contains(box.role) else { return "" }
-        var parts: [String] = [], total = 0
-        func walk(_ x: Node) {
-            if x === skip || total > 200 { return }
-            let r = shortRole(x)
-            if r == "text" || r == "heading" {
-                let t = itemLabel(x, r, interactive: false)
-                if !t.isEmpty { parts.append(t); total += t.count }
-            } else if !VALUE_ROLES.contains(r) { x.kids.forEach(walk) }   // what's typed in a field isn't a name
-        }
-        box.kids.forEach(walk)
-        if total > 200 { return "" }
-        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        let own = Names.of(skip).letters
+        let letters = box.inside.letters - own
+        if letters > 200 { return "" }
+        if letters > 0 { return own == 0 ? box.inside.text : box.inside.joined(without: skip) }
         skip = box; up = box.parent
     }
     return ""
@@ -379,9 +488,11 @@ func build(_ n: Node) -> [Item] {
     let it = Item(n, r, label, true)
     it.interactive = interactive
     // Drop children that only repeat this element's label; unwrap same-label wrappers.
-    let value = n.value.map(tidyLabel) ?? ""
+    let raw = n.value ?? "", long = raw.utf16.count > LONG
+    lazy var value = tidyLabel(raw)
+    lazy var start = clip(tidyStart(raw, 60), 60)
     it.kids = kids.flatMap { k -> [Item] in
-        if isText(k), k.label == label || (!value.isEmpty && k.label == value) { return [] }
+        if isText(k), k.label == label || (!raw.isEmpty && (!long || clip(k.label, 60) == start) && !value.isEmpty && k.label == value) { return [] }
         if k.label == label, !k.interactive || interactive { return k.kids }
         return [k]
     }
@@ -424,7 +535,12 @@ func line(_ it: Item, depth: Int) -> String {
     if !it.label.isEmpty { s += " " + quote(clip(it.label, 80)) }
     if !it.hint.isEmpty { s += " (" + clip(it.hint, 50) + ")" }
     let n = it.node
-    if VALUE_ROLES.contains(it.role), let v = n.value.map(tidyLabel), !v.isEmpty, v != it.label { s += " = " + quote(clip(v, 60)) }
+    if VALUE_ROLES.contains(it.role), let raw = n.value {
+        let v = tidyStart(raw, 60), shown = clip(v, 60)
+        // Two long texts that start the same still have to be compared in full.
+        let same = raw.utf16.count <= LONG ? v == it.label : clip(it.label, 60) == shown && tidyLabel(raw) == it.label
+        if !v.isEmpty, !same { s += " = " + quote(shown) }
+    }
     if ["slider", "stepper"].contains(it.role) {
         let mm = attrs(n.el, ["AXValue", "AXMinValue", "AXMaxValue"]).map { ($0 as? NSNumber)?.doubleValue }
         func f(_ d: Double) -> String { d == d.rounded() ? (Int(exactly: d).map(String.init) ?? String(format: "%g", d)) : String(format: "%.2f", d) }
@@ -442,26 +558,22 @@ func line(_ it: Item, depth: Int) -> String {
 
 func collapse(_ roots: [Item], budget: Int) {
     var total = roots.reduce(0) { $0 + $1.size }
-    while total > budget {
-        var best: Item? = nil
-        var bestSize = 1
-        func scan(_ it: Item, _ depth: Int) {
-            if it.collapsed > 0 { return }
-            let sz = it.size
-            if depth > 0 || roots.count > 1, !it.kids.isEmpty, sz > bestSize { best = it; bestSize = sz }
-            for k in it.kids { scan(k, depth + 1) }
-        }
-        for r in roots { scan(r, 0) }
-        guard let b = best else { break }
-        // collapse the biggest subtree's deepest big child first so the outline keeps its structure
-        var target = b
-        while let big = target.kids.filter({ !$0.kids.isEmpty && $0.collapsed == 0 }).max(by: { $0.size < $1.size }),
-              total - (big.size - 1) <= budget - 0, big.size > 1 {
+    if total <= budget { return }
+    // Fold the biggest first (the first on screen when equal). A part is always smaller than the one it's in,
+    // so only the outermost ones are ever the biggest, and folding one leaves the others as they were.
+    let parts = (roots.count > 1 ? roots : roots.flatMap { $0.kids }).filter { !$0.kids.isEmpty }
+    let bySize = parts.enumerated().map { (at: $0.offset, size: $0.element.size, item: $0.element) }
+        .sorted { $0.size != $1.size ? $0.size > $1.size : $0.at < $1.at }
+    for part in bySize {
+        if total <= budget { return }
+        // When folding less is enough, fold its deepest big child instead so the outline keeps its structure.
+        var target = part.item
+        while let big = target.kids.filter({ !$0.kids.isEmpty }).max(by: { $0.size < $1.size }),
+              total - (big.size - 1) <= budget {
             target = big
         }
-        let before = target.size
-        target.collapsed = target.kids.reduce(0) { $0 + $1.size }
-        total -= before - 1
+        target.collapsed = target.size - 1
+        total -= target.collapsed
     }
 }
 
@@ -509,11 +621,22 @@ func loadState() -> State {
     return s
 }
 
+/// Why the numbers just printed can't be used, if they couldn't be saved.
+var saveProblem: String? = nil
+
 func saveState(_ s: State) {
     try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
-    try? JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
-    chmod(stateURL.path, 0o600)
+    do {
+        // It holds what's on screen: only this user may read it. Atomic, so nobody reads half a file.
+        try JSONEncoder().encode(s).write(to: stateURL, options: .atomic)
+        chmod(stateURL.path, 0o600)
+        saveProblem = nil
+    } catch {
+        // The old file's numbers belong to another screen, and the next click would trust them: no numbers is safer.
+        let cleared = unlink(stateURL.path) == 0 || errno == ENOENT || truncate(stateURL.path, 0) == 0
+        saveProblem = "the element numbers couldn't be saved (\(error.localizedDescription)), so they won't work in the next command"
+            + (cleared ? "" : "; older ones are still in \(stateURL.path): delete that file before using any number")
+    }
 }
 
 // MARK: - apps and windows
@@ -584,6 +707,19 @@ func windowsOf(_ app: AXUIElement) throws -> [AXUIElement] {
     // The list leaves out windows on other Spaces (someone working full screen); the app still names its front one.
     for w in [axEl(attr(app, "AXFocusedWindow")), axEl(attr(app, "AXMainWindow"))].compactMap({ $0 }) where !wins.contains(where: { CFEqual($0, w) }) { wins.append(w) }
     return wins
+}
+
+/// A window that closes, or an app that quits, while it's being read answers "nothing here" for the rest
+/// of it, which looks just like a smaller window. Ask `el` once more after reading it.
+func checkStillThere(_ el: AXUIElement, _ pid: pid_t) throws {
+    if kill(pid, 0) != 0 { throw Fail("the app quit while it was being read") }
+    let asked = Date()
+    var v: CFTypeRef?
+    let e = AXUIElementCopyAttributeValue(el, "AXRole" as CFString, &v)
+    // A busy app only fails after a wait, and what was read before that is whole.
+    if e == .invalidUIElement || e == .cannotComplete && Date().timeIntervalSince(asked) < 1 {
+        throw Fail("it closed, or the app quit, while it was being read", stale: true)
+    }
 }
 
 /// The window chosen with --window (now or in an earlier call).

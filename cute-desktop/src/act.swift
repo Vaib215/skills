@@ -95,6 +95,7 @@ func snapshot(_ pid: pid_t, window: AXUIElement? = nil, patient: Bool = false) t
             if let t = r.read(win), !r.busy { tree = t; reader = r }
         }
     }
+    try checkStillThere(win, pid)
     s.wid = windowId(win)
     s.title = tree.title
     s.hash = reader.hasher.finalize()
@@ -162,6 +163,8 @@ func look(pid: pid_t, rootId: Int? = nil) throws -> String {
     guard ref.root == nil else { throw Fail("\(rootId) can't be expanded") }
     var reader = Reader(clip: windowOf(appElement(owner), title: st.window).flatMap(frameOf))
     guard let node = reader.read(el, ref.p) else { throw Fail("element \(rootId) is gone", stale: true) }
+    if reader.busy { throw Fail("could not read all of it (the app may be busy)") }
+    try checkStillThere(el, owner)
     keepRowFields = true
     let items = build(node)
     keepRowFields = false
@@ -1154,8 +1157,42 @@ func fieldText(_ el: AXUIElement) -> String? {
     return parts.isEmpty ? v : parts.joined()
 }
 
+/// `plain` for long texts, in one pass. nil = a quote or dash carries an accent or invisible mark, which the slow way leaves alone.
+private func plainFast(_ s: String) -> String? {
+    var s = s
+    return s.withUTF8 { b in
+        var out: [UInt8] = [], i = 0, marked = false   // marked = the letter before was one of the replaced ones
+        out.reserveCapacity(b.count)
+        while i < b.count {
+            let x = b[i]
+            if x < 128 {
+                if x != 32, x < 9 || x > 13 { out.append(x) }
+                marked = false; i += 1
+                continue
+            }
+            let bytes = b[i..<(i + (x >= 0xF0 ? 4 : x >= 0xE0 ? 3 : 2))], c = String(decoding: bytes, as: UTF8.self).unicodeScalars.first!
+            i = bytes.endIndex
+            let kind = c.properties.generalCategory
+            if marked, kind == .format || "-\(c)".count == 1 { return nil }
+            marked = true
+            switch c {
+            case "“", "”": out.append(34)
+            case "‘", "’": out.append(39)
+            case "—": out += [45, 45]
+            case "–": out.append(45)
+            case "…": out += [46, 46, 46]
+            default:
+                marked = false
+                if !CharacterSet.whitespacesAndNewlines.contains(c), kind != .format, c != "\u{FFFC}" { out += bytes }
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}
+
 /// Same words, whatever the app did to spaces, line breaks and typographic quotes.
 private func plain(_ s: String) -> String {
+    if s.utf16.count > LONG, let fast = plainFast(s) { return fast }
     var t = s
     for (a, b) in ["“": "\"", "”": "\"", "‘": "'", "’": "'", "—": "--", "–": "-", "…": "..."] { t = t.replacingOccurrences(of: a, with: b) }
     return String(String.UnicodeScalarView(t.unicodeScalars.filter {
@@ -1432,9 +1469,11 @@ func scroll(_ id: Int?, _ dir: String, _ amount: Int) throws -> String {
 
 func read(_ id: Int) throws -> String {
     if let ref = loadState().refs[String(id)], ref.root == "ocr" { return ref.l }
-    let (el, _, _) = try resolve(id)
+    let (el, _, pid) = try resolve(id)
     var reader = Reader()
     guard let n = reader.read(el) else { throw Fail("can't read \(id)") }
+    if reader.busy { throw Fail("could not read all of it (the app may be busy)") }
+    try checkStillThere(el, pid)
     let r = shortRole(n)
     if r == "password" { throw Fail("\(id) is a password field; it can't be read") }
     var parts = [rawLabel(n, r)]
@@ -1621,7 +1660,10 @@ func open(_ what: String) throws -> String {
         walk(tree)
         return empty
     }
-    for _ in 0..<(launched ? 14 : 2) where emptyTable() { usleep(300_000) }
+    for _ in 0..<(launched ? 14 : 2) {
+        guard emptyTable() else { break }   // each check reads the whole window
+        usleep(300_000)
+    }
     var st = loadState()
     st.pid = pid; st.screen = ""; st.refs = [:]; st.next = 1; st.wid = 0; st.pinned = nil
     saveState(st)
