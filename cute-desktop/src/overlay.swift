@@ -419,7 +419,8 @@ final class OverlayView: NSView {
             case "act":
                 drawAct(m, a, now)
             case "tell":
-                if let t = m.targets.first { tell(m.text, local(t.frame), m.kind, a) }
+                // Only on the screen it's on: the shade reaches 47 pt out.
+                if let r = m.targets.first.map({ local($0.frame) }), r.insetBy(dx: -60, dy: -50).intersects(dirty) { tell(m.text, r, m.kind, a) }
             case "note":
                 let size = bubbleSize(m.text)
                 bubble(m.text, CGRect(x: mainTop.x - size.width / 2, y: mainTop.y, width: size.width, height: size.height), a)
