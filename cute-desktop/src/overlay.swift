@@ -784,8 +784,8 @@ final class OverlayDaemon: NSObject {
     /// One after the other, each back through the main thread: one cleared meanwhile isn't looked up.
     /// In this process only the queue may ask apps things: the caches behind appElement aren't locked.
     private func follow(_ todo: ArraySlice<(Mark, Int, Ref, Target)>, of n: Int) {
+        let todo = todo.drop { gone in !view.marks.contains { $0 === gone.0 } }
         guard let (m, i, ref, t) = todo.first else { tracking = false; return }
-        guard view.marks.contains(where: { $0 === m }) else { return follow(todo.dropFirst(), of: n) }
         trackQueue.async {
             let f = m.follows[i].frame(ref, t, sharing: n)
             DispatchQueue.main.async {
