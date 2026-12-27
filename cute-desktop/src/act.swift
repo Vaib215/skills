@@ -1157,7 +1157,7 @@ func fieldText(_ el: AXUIElement) -> String? {
     return parts.isEmpty ? v : parts.joined()
 }
 
-/// `plain` in one pass over the text. nil = a quote or dash carries an accent or invisible mark, which the slow way leaves alone.
+/// `plain` for long texts, in one pass. nil = a quote or dash carries an accent or invisible mark, which the slow way leaves alone.
 private func plainFast(_ s: String) -> String? {
     var s = s
     return s.withUTF8 { b in
@@ -1192,7 +1192,7 @@ private func plainFast(_ s: String) -> String? {
 
 /// Same words, whatever the app did to spaces, line breaks and typographic quotes.
 private func plain(_ s: String) -> String {
-    if let fast = plainFast(s) { return fast }
+    if s.utf16.count > LONG, let fast = plainFast(s) { return fast }
     var t = s
     for (a, b) in ["“": "\"", "”": "\"", "‘": "'", "’": "'", "—": "--", "–": "-", "…": "..."] { t = t.replacingOccurrences(of: a, with: b) }
     return String(String.UnicodeScalarView(t.unicodeScalars.filter {

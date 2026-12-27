@@ -70,8 +70,10 @@ func axSize(_ v: AnyObject?) -> CGSize? {
     return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
 }
 
-/// Past this many UTF-16 units, only the start of a text is worked on when only its start is shown.
+/// Texts up to this many UTF-16 units take the plain, slow ways below; past it, faster ones with the same result,
+/// and only the start is worked on when only the start is shown.
 let LONG = 4096
+let START = 512   // letters of a long text that are enough for any line
 
 func clip(_ s: String, _ n: Int) -> String {
     func cut(_ s: String) -> String {
@@ -79,7 +81,7 @@ func clip(_ s: String, _ n: Int) -> String {
         return t.count <= n ? t : String(t.prefix(n - 1)) + "…"
     }
     if s.utf16.count > LONG {   // a whole document: its start is enough, unless that's nearly all blank
-        let t = cut(String(s.prefix(LONG / 2)))
+        let t = cut(String(s.prefix(START)))
         if t.count == n, t.hasSuffix("…") { return t }
     }
     return cut(s)
@@ -269,10 +271,17 @@ func tidyLabel(_ s: String) -> String {
     }
     if t.contains("  ") { t = t.replacingOccurrences(of: "  ", with: " ") }
     if digits < 6 || !maySpellDigits(t) { return t }   // the pattern below is slow, and this runs for every label
-    // One pass: joined digits can't be part of another match.
+    // Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
+    if t.utf16.count <= LONG {
+        while let m = t.range(of: SPELLED, options: .regularExpression) {
+            t.replaceSubrange(m, with: t[m].filter { $0 != " " && $0 != "," })
+        }
+        return t
+    }
+    // The same in one pass (starting over after each run takes seconds): joined digits can't be part of another match.
     let all = t as NSString
     var out = "", at = 0
-    for m in SPELLED.matches(in: t, range: NSRange(location: 0, length: all.length)) {
+    for m in try! NSRegularExpression(pattern: SPELLED).matches(in: t, range: NSRange(location: 0, length: all.length)) {
         out += all.substring(with: NSRange(location: at, length: m.range.location - at))
         out += all.substring(with: m.range).filter { $0 != " " && $0 != "," }
         at = m.range.location + m.range.length
@@ -280,8 +289,7 @@ func tidyLabel(_ s: String) -> String {
     return at == 0 ? t : out + all.substring(from: at)
 }
 
-/// Only a long run of single digits is a spelled-out number; "1 2 3 items, 10 20" stays as it is.
-private let SPELLED = try! NSRegularExpression(pattern: #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#)
+private let SPELLED = #"(\+ ?)?(?<!\d)\d([ ,]\d(?!\d)){5,}"#
 
 /// Could SPELLED match? Six digits with one space or comma between each (any letter outside ASCII may be a digit).
 private func maySpellDigits(_ s: String) -> Bool {
@@ -303,7 +311,7 @@ private func maySpellDigits(_ s: String) -> Bool {
 /// tidyLabel for a value that's clipped to `n` characters anyway: a long one is only tidied at its start.
 func tidyStart(_ s: String, _ n: Int) -> String {
     if s.utf16.count <= LONG { return tidyLabel(s) }
-    let start = String(s.prefix(LONG / 2)), t = tidyLabel(start)
+    let start = String(s.prefix(START)), t = tidyLabel(start)
     // The cut can only change the last few characters (a digit run or double space across it), so they must not show.
     // tidyLabel counts ASCII digits in the whole text before it joins other ones.
     if t.trimmingCharacters(in: .whitespacesAndNewlines).count < n + 40
