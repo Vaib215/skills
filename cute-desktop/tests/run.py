@@ -178,12 +178,14 @@ try:
         check("nothing came to the front", APP not in front())
         # a state file that can't be replaced: the old numbers must not outlive the screen they came from
         d = os.path.join(TMP, "full"); os.mkdir(d); ENV["CUTE_DESKTOP_STATE"] = os.path.join(d, "state.json")
-        silent = re.search(r'(\d+) button "Silent"', cute("look", "--window", wid)[1])[1]
+        silent = restart()[1]["Silent"]
         os.chmod(d, 0o500); c, o = cute("look", "--app", APP); n = len(log()); c2, o2 = cute("click", silent)
         check("numbers that couldn't be saved: said so, and old ones refused", "couldn't be saved" in o and c2 == 1 and since(n) == [] and "app \"" not in o2, (o[-300:], c2, o2[:60], since(n)))
         os.chmod(d, 0o700); ENV["CUTE_DESKTOP_STATE"] = STATE
         c, o = cute("quit", "Cute Fix"); check("quit needs the exact name", c == 1, o)
         stop(); time.sleep(0.7); c, o = cute("key", "f5"); check("target app has quit: keys go nowhere else", c == 1 and "has quit" in o, (c, o[:300]))
+        c, o = cute("wait", "Off", "1", "then", "wait", "Off", "1"); c2, o2 = cute("wait", "Off", "1")
+        check("target app has quit: the front app isn't read instead", c == c2 == 1 and 'app "' not in o + o2, (c, c2))   # never print it
 
     if PART == "front":
         out, i = ids(); n = len(log()); c, o = cute("click", i["Count"], "--force-mouse")

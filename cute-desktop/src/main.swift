@@ -327,8 +327,9 @@ func verdict(_ e: Error, action: Bool) -> String {
 func freshScreen(_ e: Error) -> String {
     guard (e as? Fail)?.stale == true else { return "" }
     // No app on record: the one in front is the user's own business, not a fresh copy of what was asked for.
+    // `input` refuses it too when the app on record has quit.
     if strictBackground, appArg == nil, loadState().pid <= 0 { return "; run look --app <name> first" }
-    guard let pid = try? targetPid(appArg), let s = try? look(pid: pid) else { return "" }
+    guard let pid = try? targetPid(appArg, input: true), let s = try? look(pid: pid) else { return "" }
     return "\nThe screen now (use these numbers):\n" + s
 }
 
@@ -434,7 +435,7 @@ for (i, step) in steps.enumerated() {
         if quietSettle { lines.append("(stopped here: the \(steps.count - i - 1) step\(steps.count - i == 2 ? "" : "s") after it didn't run" + (sentBefore ? "; the ones before it did, so don't resend the whole chain)" : ")")) }
         quietSettle = false
         endChainFocus()
-        if screen.isEmpty, let pid = try? targetPid(appArg), let l = try? look(pid: pid) { screen = "\n" + l }
+        if screen.isEmpty, let pid = try? targetPid(appArg, input: true), let l = try? look(pid: pid) { screen = "\n" + l }
         if sentBefore || sent { outcome = .unsure }
         rememberFront()
         finish(lines.joined(separator: "\n") + screen, ok: false)
