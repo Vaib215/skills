@@ -1660,7 +1660,10 @@ func open(_ what: String) throws -> String {
         walk(tree)
         return empty
     }
-    for _ in 0..<(launched ? 14 : 2) where emptyTable() { usleep(300_000) }
+    for _ in 0..<(launched ? 14 : 2) {
+        guard emptyTable() else { break }   // each check reads the whole window
+        usleep(300_000)
+    }
     var st = loadState()
     st.pid = pid; st.screen = ""; st.refs = [:]; st.next = 1; st.wid = 0; st.pinned = nil
     saveState(st)
